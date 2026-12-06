@@ -1,7 +1,6 @@
 //! Thumbnails of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores.
 
 mod config;
-mod fonts;
 mod render;
 mod sheet;
 mod thickness;
@@ -9,7 +8,6 @@ mod thickness;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::Parser;
 
@@ -61,22 +59,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let config = Config::load(args.config.as_deref())?;
     let document = std::fs::read(&input)?;
     let thickness = Thickness::of_file(&input, &document);
-    let tree = usvg::Tree::from_data(&document, &options(&document))?;
+    let tree = usvg::Tree::from_data(&document, &usvg::Options::default())?;
     let sheet = Sheet::from_tree(&tree, &config);
     let pixmap = render::render(&sheet, thickness.mm(), args.size)?;
     pixmap.save_png(&output)?;
     Ok(())
-}
-
-/// Parsing options; system fonts are only loaded for documents with text, as loading them takes
-/// longer than the rest of the thumbnail.
-fn options(document: &[u8]) -> usvg::Options<'static> {
-    let mut options = usvg::Options::default();
-    let has_text = document
-        .windows(5)
-        .any(|window| window == b"<text" || window == b":text");
-    if has_text {
-        options.fontdb = Arc::new(fonts::system());
-    }
-    options
 }

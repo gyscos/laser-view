@@ -66,8 +66,9 @@ impl Sheet {
             match node {
                 Node::Group(group) => self.add_group(group, config),
                 Node::Path(path) => self.add_path(path, config),
-                Node::Text(text) => self.add_group(text.flattened(), config),
-                Node::Image(_) => {}
+                // Laser software such as the Glowforge's cuts only paths: text must be converted
+                // to paths first, or it is left out.
+                Node::Text(_) | Node::Image(_) => {}
             }
         }
     }
@@ -254,6 +255,19 @@ mod tests {
         assert_eq!(sheet.slits.len(), 1);
         assert_eq!(sheet.scores.len(), 1);
         assert_eq!(sheet.engraves.len(), 1);
+    }
+
+    #[test]
+    fn text_is_ignored() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="50mm" viewBox="0 0 100 50">
+            <rect x="10" y="10" width="80" height="30" fill="none" stroke="#00a000" stroke-width="0.1"/>
+            <text x="20" y="25" font-size="5" fill="none" stroke="#0000ff" stroke-width="0.1">LABEL</text>
+            <text x="20" y="35" font-size="5" fill="#000000">ENGRAVED</text>
+        </svg>"##;
+        let sheet = sheet(svg);
+        assert_eq!(sheet.contours.len(), 1);
+        assert!(sheet.scores.is_empty());
+        assert!(sheet.engraves.is_empty());
     }
 
     #[test]

@@ -27,6 +27,9 @@ Strokes in any other colour are drawn as cuts, and fills in any other colour as 
 are the even-odd interior of the closed cuts; cuts that do not close (living hinges) are drawn as
 slits. A file without closed cuts is drawn as a plain board around its marks.
 
+Text elements are left out, as laser software such as the Glowforge's only cuts paths: convert
+text to paths to cut, score or engrave it.
+
 ## Configuration
 
 The colours of each operation are set in a TOML file. Print the defaults as a template:
