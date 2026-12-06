@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="160mm" height="100mm" viewBox="0 0 160 100" data-laser-thickness="3">
+  <path d="M10.00,10.00 L24.29,10.00 L24.29,5.00 L38.57,5.00 L38.57,10.00 L52.86,10.00 L52.86,5.00 L67.14,5.00 L67.14,10.00 L81.43,10.00 L81.43,5.00 L95.71,5.00 L95.71,10.00 L110.00,10.00 L110.00,10.00 L110.00,90.00 L110.00,90.00 L95.71,90.00 L95.71,85.00 L81.43,85.00 L81.43,90.00 L67.14,90.00 L67.14,85.00 L52.86,85.00 L52.86,90.00 L38.57,90.00 L38.57,85.00 L24.29,85.00 L24.29,90.00 L10.00,90.00 L10.00,90.00 L10.00,10.00 Z" fill="none" stroke="#00a000" stroke-width="0.1"/>
+  <circle cx="18" cy="18" r="1.6" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <circle cx="102" cy="18" r="1.6" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <circle cx="18" cy="82" r="1.6" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <circle cx="102" cy="82" r="1.6" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <rect x="40" y="62" width="40" height="12" rx="6" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M60.00,24.00 L56.47,33.15 L46.69,33.67 L54.29,39.85 L51.77,49.33 L60.00,44.00 L68.23,49.33 L65.71,39.85 L73.31,33.67 L63.53,33.15 Z" fill="#000000" stroke="none"/>
+  <rect x="22" y="22" width="76" height="56" rx="3" fill="none" stroke="#0000ff" stroke-width="0.1"/>
+  <rect x="120" y="10" width="32" height="80" rx="2" fill="none" stroke="#00a000" stroke-width="0.1"/>
+  <path d="M125.00,25 V50 M125.00,52 V75" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M126.50,20 V38 M126.50,40 V60 M126.50,62 V80" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M128.00,25 V50 M128.00,52 V75" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M129.50,20 V38 M129.50,40 V60 M129.50,62 V80" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M131.00,25 V50 M131.00,52 V75" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M132.50,20 V38 M132.50,40 V60 M132.50,62 V80" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M134.00,25 V50 M134.00,52 V75" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M135.50,20 V38 M135.50,40 V60 M135.50,62 V80" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M137.00,25 V50 M137.00,52 V75" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M138.50,20 V38 M138.50,40 V60 M138.50,62 V80" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M140.00,25 V50 M140.00,52 V75" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M141.50,20 V38 M141.50,40 V60 M141.50,62 V80" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M143.00,25 V50 M143.00,52 V75" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M144.50,20 V38 M144.50,40 V60 M144.50,62 V80" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <path d="M146.00,25 V50 M146.00,52 V75" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+  <rect x="0" y="0" width="160" height="100" fill="none" stroke="#b0b0b0" stroke-width="0.1"/>
+</svg>
