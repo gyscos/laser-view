@@ -1,0 +1,22 @@
+# laser-svg-thumbnailer configuration: which colours mean which laser operation.
+#
+# Colours are written "#rrggbb" or "#rgb". The fill and the stroke of a shape are handled
+# separately. Keys left out keep the values shown here, so a file can hold only the changes.
+
+[stroke]
+# Strokes in these colours cut through the sheet: holes, inner cutouts and part outlines.
+cut = ["#ff0000", "#00a000"]
+# Strokes in these colours are scored.
+score = ["#0000ff"]
+# Strokes in these colours are not sent to the laser: board frames, notes.
+ignore = ["#b0b0b0"]
+# What strokes in any other colour or paint do: "cut", "score" or "ignore".
+other = "cut"
+
+[fill]
+# Fills in these colours are engraved.
+engrave = ["#000000"]
+# Fills in these colours are not sent to the laser: page backgrounds.
+ignore = ["#ffffff"]
+# What fills in any other colour or paint do: "engrave" or "ignore".
+other = "engrave"

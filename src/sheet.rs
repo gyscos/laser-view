@@ -1,26 +1,9 @@
-//! Laser operations read from an SVG, classified by the colour standard.
+//! Laser operations read from an SVG, classified by colour.
 
 use tiny_skia::{FillRule, Path, PathBuilder, PathSegment, Point, Rect};
-use usvg::{Color, Node, Paint};
+use usvg::Node;
 
-/// Stroke colour of scores.
-pub const SCORE_COLOUR: Color = Color {
-    red: 0x00,
-    green: 0x00,
-    blue: 0xff,
-};
-/// Stroke colour of references that are never sent to the laser, such as the board frame.
-pub const REFERENCE_COLOUR: Color = Color {
-    red: 0xb0,
-    green: 0xb0,
-    blue: 0xb0,
-};
-/// Fill colour of page backgrounds, which are not engraved.
-pub const BACKGROUND_COLOUR: Color = Color {
-    red: 0xff,
-    green: 0xff,
-    blue: 0xff,
-};
+use crate::config::{Config, FillOperation, StrokeOperation};
 
 /// Largest length of the chords that replace a curve, in SVG pixels.
 const FLATTEN_STEP_PX: f32 = 2.0;
@@ -28,28 +11,6 @@ const FLATTEN_STEP_PX: f32 = 2.0;
 const MAX_CHORDS_PER_CURVE: f32 = 64.0;
 /// Distance under which the ends of a subpath count as joined, in SVG pixels.
 const CLOSE_TOLERANCE_PX: f32 = 0.05;
-
-/// What the laser does along a stroke.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StrokeOperation {
-    Cut,
-    Score,
-    Reference,
-}
-
-impl StrokeOperation {
-    /// The operation of a stroke of this colour. Colours other than score and reference ones are
-    /// cuts: red holes, green outlines, or one colour per setting in a calibration file.
-    pub fn of_colour(colour: Color) -> Self {
-        if colour == SCORE_COLOUR {
-            return Self::Score;
-        }
-        if colour == REFERENCE_COLOUR {
-            return Self::Reference;
-        }
-        Self::Cut
-    }
-}
 
 /// A chain of points in SVG pixels; a closed one does not repeat its first point.
 pub type Polyline = Vec<Point>;
@@ -78,9 +39,9 @@ struct Subpath {
 }
 
 impl Sheet {
-    pub fn from_tree(tree: &usvg::Tree) -> Self {
+    pub fn from_tree(tree: &usvg::Tree, config: &Config) -> Self {
         let mut sheet = Self::default();
-        sheet.add_group(tree.root());
+        sheet.add_group(tree.root(), config);
         sheet
     }
 
@@ -100,18 +61,18 @@ impl Sheet {
             .reduce(|a, b| union(&a, &b))
     }
 
-    fn add_group(&mut self, group: &usvg::Group) {
+    fn add_group(&mut self, group: &usvg::Group, config: &Config) {
         for node in group.children() {
             match node {
-                Node::Group(group) => self.add_group(group),
-                Node::Path(path) => self.add_path(path),
-                Node::Text(text) => self.add_group(text.flattened()),
+                Node::Group(group) => self.add_group(group, config),
+                Node::Path(path) => self.add_path(path, config),
+                Node::Text(text) => self.add_group(text.flattened(), config),
                 Node::Image(_) => {}
             }
         }
     }
 
-    fn add_path(&mut self, path: &usvg::Path) {
+    fn add_path(&mut self, path: &usvg::Path, config: &Config) {
         if !path.is_visible() {
             return;
         }
@@ -119,7 +80,7 @@ impl Sheet {
             return;
         };
         if let Some(fill) = path.fill()
-            && is_engraved(fill.paint())
+            && config.fill_operation(fill.paint()) == FillOperation::Engrave
         {
             let rule = match fill.rule() {
                 usvg::FillRule::NonZero => FillRule::Winding,
@@ -130,23 +91,19 @@ impl Sheet {
                 rule,
             });
         }
-        let Some(Paint::Color(colour)) = path.stroke().map(|stroke| stroke.paint()) else {
+        let Some(stroke) = path.stroke() else {
             return;
         };
-        let operation = StrokeOperation::of_colour(*colour);
+        let operation = config.stroke_operation(stroke.paint());
         for subpath in flatten(&data) {
             match operation {
                 StrokeOperation::Cut if subpath.is_closed => self.contours.push(subpath.points),
                 StrokeOperation::Cut => self.slits.push(subpath.points),
                 StrokeOperation::Score => self.scores.push(subpath.points),
-                StrokeOperation::Reference => {}
+                StrokeOperation::Ignore => {}
             }
         }
     }
-}
-
-fn is_engraved(paint: &Paint) -> bool {
-    !matches!(paint, Paint::Color(colour) if *colour == BACKGROUND_COLOUR)
 }
 
 fn union(a: &Rect, b: &Rect) -> Rect {
@@ -279,7 +236,7 @@ mod tests {
 
     fn sheet(svg: &str) -> Sheet {
         let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
-        Sheet::from_tree(&tree)
+        Sheet::from_tree(&tree, &Config::default())
     }
 
     #[test]

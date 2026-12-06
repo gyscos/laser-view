@@ -318,7 +318,12 @@ mod tests {
 
     fn render_svg(svg: &str, size_px: u32) -> Pixmap {
         let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
-        render(&Sheet::from_tree(&tree), 3.0, size_px).unwrap()
+        render(
+            &Sheet::from_tree(&tree, &crate::config::Config::default()),
+            3.0,
+            size_px,
+        )
+        .unwrap()
     }
 
     fn alpha_at(pixmap: &Pixmap, x: u32, y: u32) -> u8 {
@@ -380,7 +385,11 @@ mod tests {
         </svg>"##;
         let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
         assert!(matches!(
-            render(&Sheet::from_tree(&tree), 3.0, 128),
+            render(
+                &Sheet::from_tree(&tree, &crate::config::Config::default()),
+                3.0,
+                128
+            ),
             Err(Error::Empty)
         ));
     }

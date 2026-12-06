@@ -11,8 +11,8 @@ thumbnailer spec (GNOME Files, Nemo, Caja, ...) use this thumbnailer instead of 
 
 ## Colours
 
-Each colour is a separate step in the laser software (built for the Glowforge, but nothing here is
-specific to it):
+Each colour is a separate step in the laser software. By default (built for the Glowforge, but
+nothing here is specific to it):
 
 | Colour | Drawn as | Operation |
 |---|---|---|
@@ -20,11 +20,40 @@ specific to it):
 | `#00a000` green | stroke, no fill | cut: part outlines, set to run last |
 | `#0000ff` blue | stroke, no fill | score |
 | `#000000` black | fill, no stroke | engrave |
-| `#b0b0b0` light grey | stroke | reference, such as the board frame: not drawn |
+| `#b0b0b0` light grey | stroke | ignored: board frame, notes |
+| `#ffffff` white | fill | ignored: page background |
 
-Any other stroke colour is drawn as a cut, and any fill other than white as an engrave. The parts
+Strokes in any other colour are drawn as cuts, and fills in any other colour as engraves. The parts
 are the even-odd interior of the closed cuts; cuts that do not close (living hinges) are drawn as
 slits. A file without closed cuts is drawn as a plain board around its marks.
+
+## Configuration
+
+The colours of each operation are set in a TOML file. Print the defaults as a template:
+
+```sh
+laser-svg-thumbnailer --print-default-config > config.toml
+```
+
+A file only needs the keys it changes; the others keep their default. For example, to also score
+grey strokes and ignore strokes in colours not listed:
+
+```toml
+[stroke]
+score = ["#0000ff", "#808080"]
+other = "ignore"
+```
+
+The first of these files that exists is used:
+
+1. the file given with `--config`;
+2. `$XDG_CONFIG_HOME/laser-svg-thumbnailer/config.toml` (`~/.config/...`);
+3. `/usr/local/etc/laser-svg-thumbnailer/config.toml`.
+
+GNOME runs thumbnailers in a sandbox that hides the home directory and `/etc`, so GNOME Files only
+sees the last one. A configuration error (unknown key, invalid colour, a colour listed under two
+operations) makes every thumbnail fail with a message on stderr, rather than drawing with colours
+you did not mean.
 
 ## Sheet thickness
 
@@ -50,6 +79,7 @@ cargo build --release
 install -Dm755 target/release/laser-svg-thumbnailer /usr/bin/laser-svg-thumbnailer
 install -Dm644 data/laser-svg.xml /usr/share/mime/packages/laser-svg.xml
 install -Dm644 data/laser-svg.thumbnailer /usr/share/thumbnailers/laser-svg.thumbnailer
+install -Dm644 data/config.toml /usr/share/doc/laser-svg-thumbnailer/config.toml
 update-mime-database /usr/share/mime
 ```
 
