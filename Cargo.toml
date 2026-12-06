@@ -1,6 +1,6 @@
 [package]
 name = "laser-svg-thumbnailer"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Thumbnails of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores"
 license = "MIT"

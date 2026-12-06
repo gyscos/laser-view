@@ -1,6 +1,7 @@
 //! Thumbnails of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores.
 
 mod config;
+mod fonts;
 mod render;
 mod sheet;
 mod thickness;
@@ -75,9 +76,7 @@ fn options(document: &[u8]) -> usvg::Options<'static> {
         .windows(5)
         .any(|window| window == b"<text" || window == b":text");
     if has_text {
-        let mut fontdb = usvg::fontdb::Database::new();
-        fontdb.load_system_fonts();
-        options.fontdb = Arc::new(fontdb);
+        options.fontdb = Arc::new(fonts::system());
     }
     options
 }
