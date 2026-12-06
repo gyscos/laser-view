@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=laser-view
+Exec=timeout 30 laser-view --size %s %i %o
+MimeType=image/x-laser-svg;

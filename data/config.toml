@@ -1,4 +1,4 @@
-# laser-svg-thumbnailer configuration: which colours mean which laser operation.
+# laser-view configuration: which colours mean which laser operation.
 #
 # Colours are written "#rrggbb" or "#rgb". The fill and the stroke of a shape are handled
 # separately. Keys left out keep the values shown here, so a file can hold only the changes.

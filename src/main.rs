@@ -1,4 +1,4 @@
-//! Thumbnails of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores.
+//! Previews of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores.
 
 mod config;
 mod render;
@@ -22,8 +22,8 @@ struct Args {
     #[arg(short, long, default_value_t = 256)]
     size: u32,
     /// Configuration file mapping colours to laser operations. Defaults to
-    /// `$XDG_CONFIG_HOME/laser-svg-thumbnailer/config.toml`, then
-    /// `/usr/local/etc/laser-svg-thumbnailer/config.toml`, then the built-in colour standard.
+    /// `$XDG_CONFIG_HOME/laser-view/config.toml`, then
+    /// `/usr/local/etc/laser-view/config.toml`, then the built-in colour standard.
     #[arg(short, long)]
     config: Option<PathBuf>,
     /// Print the default configuration, a template for a configuration file, and exit.
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("laser-svg-thumbnailer: {error}");
+            eprintln!("laser-view: {error}");
             ExitCode::FAILURE
         }
     }

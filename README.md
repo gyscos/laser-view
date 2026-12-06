@@ -1,7 +1,7 @@
-# laser-svg-thumbnailer
+# laser-view
 
-Thumbnails of laser cutting files: a tilted 3D view of the parts cut from the sheet, with their
-engraves and scores.
+Previews of laser cutting files: a tilted 3D view of the parts cut from the sheet, with their
+engraves and scores. It renders PNG images of any size, and doubles as a file manager thumbnailer.
 
 ![Thumbnail of examples/panel.laser.svg](docs/examples.png)
 
@@ -35,7 +35,7 @@ text to paths to cut, score or engrave it.
 The colours of each operation are set in a TOML file. Print the defaults as a template:
 
 ```sh
-laser-svg-thumbnailer --print-default-config > config.toml
+laser-view --print-default-config > config.toml
 ```
 
 A file only needs the keys it changes; the others keep their default. For example, to also score
@@ -50,8 +50,8 @@ other = "ignore"
 The first of these files that exists is used:
 
 1. the file given with `--config`;
-2. `$XDG_CONFIG_HOME/laser-svg-thumbnailer/config.toml` (`~/.config/...`);
-3. `/usr/local/etc/laser-svg-thumbnailer/config.toml`.
+2. `$XDG_CONFIG_HOME/laser-view/config.toml` (`~/.config/...`);
+3. `/usr/local/etc/laser-view/config.toml`.
 
 GNOME runs thumbnailers in a sandbox that hides the home directory and `/etc`, so GNOME Files only
 sees the last one. A configuration error (unknown key, invalid colour, a colour listed under two
@@ -72,17 +72,19 @@ Walls are drawn at least 3 pixels high, so thin sheets still read as 3D in small
 ## Usage
 
 ```sh
-laser-svg-thumbnailer --size 256 part.laser.svg part.png
+laser-view --size 2048 part.laser.svg part.png
 ```
+
+`--size` is the length of the larger side of the image, in pixels.
 
 ## Installing
 
 ```sh
 cargo build --release
-install -Dm755 target/release/laser-svg-thumbnailer /usr/bin/laser-svg-thumbnailer
+install -Dm755 target/release/laser-view /usr/bin/laser-view
 install -Dm644 data/laser-svg.xml /usr/share/mime/packages/laser-svg.xml
-install -Dm644 data/laser-svg.thumbnailer /usr/share/thumbnailers/laser-svg.thumbnailer
-install -Dm644 data/config.toml /usr/share/doc/laser-svg-thumbnailer/config.toml
+install -Dm644 data/laser-view.thumbnailer /usr/share/thumbnailers/laser-view.thumbnailer
+install -Dm644 data/config.toml /usr/share/doc/laser-view/config.toml
 update-mime-database /usr/share/mime
 ```
 

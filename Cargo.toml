@@ -1,12 +1,12 @@
 [package]
-name = "laser-svg-thumbnailer"
-version = "0.3.0"
+name = "laser-view"
+version = "0.4.0"
 edition = "2024"
-description = "Thumbnails of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores"
+description = "Previews and thumbnails of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores"
 license = "MIT"
-repository = "https://github.com/gyscos/laser-svg-thumbnailer"
+repository = "https://github.com/gyscos/laser-view"
 readme = "README.md"
-keywords = ["laser", "svg", "thumbnail", "glowforge"]
+keywords = ["laser", "svg", "preview", "thumbnail", "glowforge"]
 categories = ["command-line-utilities", "graphics"]
 exclude = ["docs/"]
 

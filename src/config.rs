@@ -11,10 +11,10 @@ pub const DEFAULT_TOML: &str = include_str!("../data/config.toml");
 
 /// Configuration file read when `--config` is not given, relative to the user configuration
 /// directory (`$XDG_CONFIG_HOME`, or `~/.config`).
-const USER_FILE: &str = "laser-svg-thumbnailer/config.toml";
+const USER_FILE: &str = "laser-view/config.toml";
 /// Configuration file read when the user has none. Sandboxed thumbnailers (GNOME) see `/usr` but
 /// neither `/etc` nor the home directory, so it lives under `/usr/local`.
-pub const SYSTEM_FILE: &str = "/usr/local/etc/laser-svg-thumbnailer/config.toml";
+pub const SYSTEM_FILE: &str = "/usr/local/etc/laser-view/config.toml";
 
 /// What the laser does along a stroke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
