@@ -3,11 +3,14 @@
 //! Every cut is added as straight segments between vertices. Points closer than the join
 //! tolerance share a vertex, segments are split where they cross or where a vertex lies on them,
 //! and duplicates collapse, so the cuts form a planar graph however the outlines were written.
-//! Branches that enclose nothing are slits. Each face of the graph is material when an odd number
-//! of cut lines separates it from the outside: one for a part, two for a hole in it, three for a
-//! part inside that hole. An edge drawn by two different closed cuts does not count, as in the
-//! even-odd rule: a rectangle drawn on the edge of an outline is a notch, not a second part. A
-//! cut drawn twice the same way counts once.
+//! Branches that enclose nothing are slits.
+//!
+//! The material changes across the edges of loops: the distinct closed cuts, compared by their
+//! edges, and the outer boundary of each connected part of the graph where open cuts draw some of
+//! it, as when an outline is written as separate lines. An edge on an even number of loops does
+//! not change it, as in the even-odd rule: a rectangle drawn on the edge of an outline is a notch.
+//! Other open cuts divide the material into pieces without changing it, like the lines of a
+//! jigsaw puzzle.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -18,16 +21,29 @@ use crate::sheet::{Closure, PX_PER_MM, Polyline};
 /// Distance under which two cut points are the same vertex, or a vertex lies on a segment, in SVG
 /// pixels (0.1 mm): the beam cuts through a narrower gap.
 pub const JOIN_TOLERANCE_PX: f32 = 0.1 * PX_PER_MM;
-/// Cells along the larger side of the grids that find nearby segments and faces.
-const GRID_CELLS: f32 = 256.0;
+/// Fewest and most cells along a side of the grid that finds crossing segments; between the two,
+/// twice the square root of the number of segments.
+const MIN_SEGMENT_CELLS: f32 = 256.0;
+const MAX_SEGMENT_CELLS: f32 = 4096.0;
+/// Cells along a side of the grid that finds the face holding each connected part.
+const FACE_CELLS: f32 = 256.0;
+/// Fraction of the points left out at each end when sizing the grids, so that a stray mark far
+/// away does not make the cells large.
+const GRID_OUTLIER_FRACTION: f32 = 0.01;
 /// Most grid entries, segment pairs and point-in-face steps joining may take: it bounds the time
 /// joining takes, far above what real sheets need.
 const MAX_WORK: usize = 20_000_000;
+/// Most vertices, crossings included.
+const MAX_VERTICES: usize = 300_000;
+/// Most grid cells a face is listed in; larger faces are kept apart and tested for every point.
+const MAX_FACE_CELLS: usize = 64;
 
 /// A straight cut between two points, in SVG pixels.
 pub type Segment = [Point; 2];
 type Vertex = usize;
 type Face = usize;
+/// An undirected edge, as its two vertices, smaller first.
+type Edge = [Vertex; 2];
 /// Cell of a grid, as integer coordinates.
 type Cell = [i64; 2];
 
@@ -41,15 +57,15 @@ pub struct Cuts {
     points: Vec<Point>,
     /// The vertices, on a grid whose cells are the join tolerance wide.
     vertex_grid: HashMap<Cell, Vec<Vertex>>,
-    /// Segments as their two vertices, smaller first; may hold duplicates until joined.
-    segments: Vec<[Vertex; 2]>,
-    /// The segments of each cut as drawn.
+    /// Segments; may hold duplicates until joined.
+    segments: Vec<Edge>,
+    /// The cuts as drawn.
     drawn: Vec<Drawn>,
 }
 
-/// One cut as drawn, as its segments.
+/// One cut as drawn: its vertices in order.
 struct Drawn {
-    segments: Vec<[Vertex; 2]>,
+    path: Vec<Vertex>,
     closure: Closure,
 }
 
@@ -60,7 +76,7 @@ pub struct Joined {
     pub material: Vec<Polyline>,
     /// Cut edges with material on one side only, where walls stand.
     pub walls: Vec<Segment>,
-    /// Cut lines through the material: slits, and edges between neighbouring parts.
+    /// Cut lines through the material: slits, and edges between neighbouring pieces.
     pub slits: Vec<Segment>,
     /// Every cut edge, slits included.
     pub edges: Vec<Segment>,
@@ -69,23 +85,23 @@ pub struct Joined {
 impl Cuts {
     /// Adds a cut along `points`, back to the first one if `closure` is closed.
     pub fn add(&mut self, points: &[Point], closure: Closure) {
-        let vertices: Vec<Vertex> = points.iter().map(|point| self.vertex(*point)).collect();
+        let mut path: Vec<Vertex> = points.iter().map(|point| self.snap(*point)).collect();
+        path.dedup();
+        if closure == Closure::Closed && path.len() > 1 && path.first() == path.last() {
+            path.pop();
+        }
         let closing = match closure {
-            Closure::Closed => vertices.last().zip(vertices.first()),
-            Closure::Open => None,
+            Closure::Closed if path.len() > 1 => path.last().zip(path.first()),
+            _ => None,
         };
-        let pairs = vertices.windows(2).map(|pair| (&pair[0], &pair[1]));
-        let segments: Vec<[Vertex; 2]> = pairs
-            .chain(closing)
-            .filter(|(a, b)| a != b)
-            .map(|(&a, &b)| edge_key(a, b))
-            .collect();
-        self.segments.extend(&segments);
-        self.drawn.push(Drawn { segments, closure });
+        let pairs = path.windows(2).map(|pair| (&pair[0], &pair[1]));
+        self.segments
+            .extend(pairs.chain(closing).map(|(&a, &b)| edge_key(a, b)));
+        self.drawn.push(Drawn { path, closure });
     }
 
-    /// The vertex nearest `point` within the join tolerance, or a new one.
-    fn vertex(&mut self, point: Point) -> Vertex {
+    /// The vertex nearest `point` within the join tolerance, or else a new vertex there.
+    fn snap(&mut self, point: Point) -> Vertex {
         let cell = grid_cell(point, Point::zero(), JOIN_TOLERANCE_PX);
         let nearest = neighbourhood(cell)
             .filter_map(|cell| self.vertex_grid.get(&cell))
@@ -108,131 +124,84 @@ impl Cuts {
     /// Sorts the cuts into material, walls and slits.
     pub fn join(mut self) -> Result<Joined, TooComplex> {
         let mut work = Work::default();
-        let planar = self.planarize(&mut work)?;
-        let flips = self.flipping_edges(&planar.pieces_of);
-        let mut graph = Graph::new(&self.points, &planar.segments);
+        self.segments.sort_unstable();
+        self.segments.dedup();
+        let cells =
+            (2.0 * (self.segments.len() as f32).sqrt()).clamp(MIN_SEGMENT_CELLS, MAX_SEGMENT_CELLS);
+        let grid = Grid::fitted(&self.points, cells);
+        let index = self.index_segments(&grid, &mut work)?;
+        let mut splits: Vec<Vec<Vertex>> = vec![Vec::new(); self.segments.len()];
+        self.split_at_crossings(&index, &grid, &mut splits, &mut work)?;
+        self.split_at_vertices(&index, &grid, &mut splits, &mut work)?;
+        let pieces = self.pieces(splits);
+
+        let mut planar: Vec<Edge> = pieces
+            .values()
+            .flat_map(|chain| chain.windows(2).map(|pair| edge_key(pair[0], pair[1])))
+            .collect();
+        planar.sort_unstable();
+        planar.dedup();
+        let mut graph = Graph::new(&self.points, &planar);
         let pruned = graph.prune_branches();
         let faces = graph.faces();
-        let is_material = faces.classify(&graph, &flips, &mut work)?;
+        let outer = faces.outer_faces();
+        let flips = self.flipping_edges(&pieces, &faces, &outer);
+        let face_grid = Grid::fitted(&self.points, FACE_CELLS);
+        let is_material = faces.classify(&graph, &outer, &flips, face_grid, &mut work)?;
         let edges = graph.edges(&faces, &is_material);
-        let mut slits = pruned.clone();
-        slits.extend(edges.slits);
+        let mut slits = edges.slits;
+        slits.extend(&pruned);
         let mut all = edges.all;
         all.extend(pruned);
         Ok(Joined {
-            material: faces.material(&is_material),
+            material: faces.material(&outer, &is_material),
             walls: edges.walls,
             slits,
             edges: all,
         })
     }
 
-    /// The segments split wherever they cross or a vertex lies on them, without duplicates.
-    fn planarize(&mut self, work: &mut Work) -> Result<Planar, TooComplex> {
-        self.segments.sort_unstable();
-        self.segments.dedup();
-        let Some(bounds) = Rect::from_points(&self.points) else {
-            return Ok(Planar {
-                segments: Vec::new(),
-                pieces_of: HashMap::new(),
-            });
-        };
-        let grid = Grid {
-            origin: Point::from_xy(bounds.left(), bounds.top()),
-            cell_px: (bounds.width().max(bounds.height()) / GRID_CELLS).max(JOIN_TOLERANCE_PX),
-        };
-        let mut cells: HashMap<Cell, Vec<usize>> = HashMap::new();
-        for (index, segment) in self.segments.iter().enumerate() {
-            let [start, end] = segment.map(|vertex| self.points[vertex]);
-            let covered = cells_along(start, end, &grid);
+    /// The segments in the grid cells they pass through.
+    fn index_segments(
+        &self,
+        grid: &Grid,
+        work: &mut Work,
+    ) -> Result<HashMap<Cell, Vec<usize>>, TooComplex> {
+        let mut index: HashMap<Cell, Vec<usize>> = HashMap::new();
+        for (segment, ends) in self.segments.iter().enumerate() {
+            let [start, end] = ends.map(|vertex| self.points[vertex]);
+            let covered = cells_along(start, end, grid);
             work.add(covered.len())?;
             for cell in covered {
-                cells.entry(cell).or_default().push(index);
+                index.entry(cell).or_default().push(segment);
             }
         }
-        let mut keys: Vec<Cell> = cells.keys().copied().collect();
-        keys.sort_unstable();
-
-        let mut splits: Vec<Vec<Vertex>> = vec![Vec::new(); self.segments.len()];
-        for key in &keys {
-            let list = &cells[key];
-            for (i, &first) in list.iter().enumerate() {
-                work.add(list.len() - i - 1)?;
-                for &second in &list[i + 1..] {
-                    self.split_at_crossing(first, second, *key, &grid, &mut splits);
-                }
-            }
-        }
-        // The vertices, including those made at crossings, split the segments they lie on: the
-        // neighbouring cells hold every segment within the join tolerance of a vertex.
-        for vertex in 0..self.points.len() {
-            let around = neighbourhood(grid.cell(self.points[vertex]));
-            for list in around.filter_map(|cell| cells.get(&cell)) {
-                work.add(list.len())?;
-                for &index in list {
-                    if self.lies_inside(vertex, self.segments[index]) {
-                        splits[index].push(vertex);
-                    }
-                }
-            }
-        }
-
-        let mut pieces_of = HashMap::with_capacity(self.segments.len());
-        for (index, &[a, b]) in self.segments.iter().enumerate() {
-            let mut inner = std::mem::take(&mut splits[index]);
-            let (start, end) = (self.points[a], self.points[b]);
-            let along = |vertex: &Vertex| projection(self.points[*vertex], start, end);
-            inner.sort_by(|x, y| along(x).total_cmp(&along(y)));
-            inner.dedup();
-            let mut pieces = Vec::with_capacity(inner.len() + 1);
-            let mut previous = a;
-            for vertex in inner.into_iter().chain([b]) {
-                if vertex != previous {
-                    pieces.push(edge_key(previous, vertex));
-                    previous = vertex;
-                }
-            }
-            pieces_of.insert([a, b], pieces);
-        }
-        let mut segments: Vec<[Vertex; 2]> = pieces_of.values().flatten().copied().collect();
-        segments.sort_unstable();
-        segments.dedup();
-        Ok(Planar {
-            segments,
-            pieces_of,
-        })
+        Ok(index)
     }
 
-    /// The planar edges crossing which goes from material to empty space or back: those drawn
-    /// an odd number of times by the distinct closed cuts, and those only open cuts draw.
-    fn flipping_edges(&self, pieces_of: &PiecesOf) -> HashSet<[Vertex; 2]> {
-        let mut loops: HashSet<Vec<[Vertex; 2]>> = HashSet::new();
-        let mut open: HashSet<[Vertex; 2]> = HashSet::new();
-        for drawn in &self.drawn {
-            let edges = drawn
-                .segments
-                .iter()
-                .flat_map(|segment| pieces_of[segment].iter().copied());
-            match drawn.closure {
-                Closure::Open => open.extend(edges),
-                Closure::Closed => {
-                    let mut edges: Vec<[Vertex; 2]> = edges.collect();
-                    edges.sort_unstable();
-                    loops.insert(odd_edges(edges));
+    /// Records a vertex where each two segments cross.
+    fn split_at_crossings(
+        &mut self,
+        index: &HashMap<Cell, Vec<usize>>,
+        grid: &Grid,
+        splits: &mut [Vec<Vertex>],
+        work: &mut Work,
+    ) -> Result<(), TooComplex> {
+        let mut cells: Vec<Cell> = index.keys().copied().collect();
+        cells.sort_unstable();
+        for cell in cells {
+            let list = &index[&cell];
+            work.add(list.len() * list.len().saturating_sub(1) / 2)?;
+            for (i, &first) in list.iter().enumerate() {
+                for &second in &list[i + 1..] {
+                    self.split_at_crossing(first, second, cell, grid, splits);
+                }
+                if self.points.len() > MAX_VERTICES {
+                    return Err(TooComplex);
                 }
             }
         }
-        let mut count: HashMap<[Vertex; 2], usize> = HashMap::new();
-        for edge in loops.iter().flatten() {
-            *count.entry(*edge).or_default() += 1;
-        }
-        let only_open = open.into_iter().filter(|edge| !count.contains_key(edge));
-        count
-            .iter()
-            .filter(|(_, count)| *count % 2 == 1)
-            .map(|(edge, _)| *edge)
-            .chain(only_open)
-            .collect()
+        Ok(())
     }
 
     /// Splits the segments numbered `first` and `second` where they cross, if that is in or next
@@ -253,22 +222,46 @@ impl Cuts {
         }
         let [a, b] = first_ends.map(|vertex| self.points[vertex]);
         let [c, d] = second_ends.map(|vertex| self.points[vertex]);
-        let Some(point) = crossing(a, b, c, d) else {
+        let Some(point) = intersection(a, b, c, d) else {
             return;
         };
         if !grid.is_near(cell, point) {
             return;
         }
-        let vertex = self.vertex(point);
-        for index in [first, second] {
-            if !self.segments[index].contains(&vertex) {
-                splits[index].push(vertex);
+        let vertex = self.snap(point);
+        for segment in [first, second] {
+            if !self.segments[segment].contains(&vertex) {
+                splits[segment].push(vertex);
             }
         }
     }
 
+    /// Records each vertex, crossings included, on the segments it lies on.
+    fn split_at_vertices(
+        &self,
+        index: &HashMap<Cell, Vec<usize>>,
+        grid: &Grid,
+        splits: &mut [Vec<Vertex>],
+        work: &mut Work,
+    ) -> Result<(), TooComplex> {
+        for (vertex, &point) in self.points.iter().enumerate() {
+            for cell in grid.cells_near(point) {
+                let Some(list) = index.get(&cell) else {
+                    continue;
+                };
+                work.add(list.len())?;
+                for &segment in list {
+                    if self.lies_inside(vertex, self.segments[segment]) {
+                        splits[segment].push(vertex);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `vertex` lies on `segment` within the join tolerance, away from its ends.
-    fn lies_inside(&self, vertex: Vertex, segment: [Vertex; 2]) -> bool {
+    fn lies_inside(&self, vertex: Vertex, segment: Edge) -> bool {
         if segment.contains(&vertex) {
             return false;
         }
@@ -284,6 +277,67 @@ impl Cuts {
         );
         foot.distance(point) < JOIN_TOLERANCE_PX
     }
+
+    /// The vertices along each segment from its first vertex to its second, splits included.
+    fn pieces(&self, mut splits: Vec<Vec<Vertex>>) -> Pieces {
+        let mut pieces = HashMap::with_capacity(self.segments.len());
+        for (segment, &[a, b]) in self.segments.iter().enumerate() {
+            let mut inner = std::mem::take(&mut splits[segment]);
+            let (start, end) = (self.points[a], self.points[b]);
+            let along = |vertex: &Vertex| projection(self.points[*vertex], start, end);
+            inner.sort_by(|x, y| along(x).total_cmp(&along(y)));
+            let mut chain = vec![a];
+            chain.extend(inner);
+            chain.push(b);
+            chain.dedup();
+            pieces.insert([a, b], chain);
+        }
+        pieces
+    }
+
+    /// The planar edges across which the material changes: those on an odd number of loops.
+    fn flipping_edges(&self, pieces: &Pieces, faces: &Faces, outer: &[Face]) -> HashSet<Edge> {
+        let mut closed_edges: HashSet<Edge> = HashSet::new();
+        let mut loops: HashSet<Vec<Edge>> = HashSet::new();
+        for drawn in &self.drawn {
+            if drawn.closure == Closure::Open {
+                continue;
+            }
+            let closing = drawn.path.first().copied();
+            let walk = drawn
+                .path
+                .iter()
+                .copied()
+                .chain(closing)
+                .collect::<Vec<Vertex>>();
+            let steps = walk
+                .windows(2)
+                .filter(|pair| pair[0] != pair[1])
+                .flat_map(|pair| planar_steps(pieces, pair[0], pair[1]));
+            let edges = loop_edges(steps);
+            closed_edges.extend(&edges);
+            loops.insert(edges);
+        }
+        for &face in outer {
+            let walk = &faces.list[face].vertices;
+            let closing = walk.first().copied();
+            let steps: Vec<Vertex> = walk.iter().copied().chain(closing).collect();
+            let edges = loop_edges(steps.windows(2).map(|pair| [pair[0], pair[1]]));
+            if edges.iter().all(|edge| closed_edges.contains(edge)) {
+                continue;
+            }
+            loops.insert(edges);
+        }
+        let mut count: HashMap<Edge, usize> = HashMap::new();
+        for edge in loops.iter().flatten() {
+            *count.entry(*edge).or_default() += 1;
+        }
+        count
+            .into_iter()
+            .filter(|(_, count)| count % 2 == 1)
+            .map(|(edge, _)| edge)
+            .collect()
+    }
 }
 
 struct Near {
@@ -291,27 +345,34 @@ struct Near {
     distance: f32,
 }
 
-/// The planar pieces of each segment, by its two vertices.
-type PiecesOf = HashMap<[Vertex; 2], Vec<[Vertex; 2]>>;
+/// The vertices along each segment, by the segment's two vertices.
+type Pieces = HashMap<Edge, Vec<Vertex>>;
 
-/// The cuts split into a planar graph.
-struct Planar {
-    segments: Vec<[Vertex; 2]>,
-    pieces_of: PiecesOf,
+/// The planar edges, as directed steps, along the drawn segment from `from` to `to`.
+fn planar_steps(pieces: &Pieces, from: Vertex, to: Vertex) -> Vec<[Vertex; 2]> {
+    let chain = &pieces[&edge_key(from, to)];
+    let steps = chain.windows(2).map(|pair| [pair[0], pair[1]]);
+    if from < to {
+        steps.collect()
+    } else {
+        steps.rev().map(|[a, b]| [b, a]).collect()
+    }
 }
 
-/// The edges of a sorted list that appear an odd number of times: a closed cut that goes back
-/// over an edge leaves it.
-fn odd_edges(sorted: Vec<[Vertex; 2]>) -> Vec<[Vertex; 2]> {
-    let mut odd: Vec<[Vertex; 2]> = Vec::with_capacity(sorted.len());
-    for edge in sorted {
-        if odd.last() == Some(&edge) {
-            odd.pop();
-        } else {
-            odd.push(edge);
-        }
+/// The edges a closed walk goes along more often one way than the other, sorted: a walk that
+/// goes back over an edge leaves it out, one that goes round twice keeps it.
+fn loop_edges(steps: impl IntoIterator<Item = [Vertex; 2]>) -> Vec<Edge> {
+    let mut net: HashMap<Edge, i64> = HashMap::new();
+    for [a, b] in steps {
+        *net.entry(edge_key(a, b)).or_default() += if a < b { 1 } else { -1 };
     }
-    odd
+    let mut edges: Vec<Edge> = net
+        .into_iter()
+        .filter(|(_, net)| *net != 0)
+        .map(|(edge, _)| edge)
+        .collect();
+    edges.sort_unstable();
+    edges
 }
 
 /// A count of steps that fails past `MAX_WORK`.
@@ -330,7 +391,7 @@ impl Work {
     }
 }
 
-fn edge_key(a: Vertex, b: Vertex) -> [Vertex; 2] {
+fn edge_key(a: Vertex, b: Vertex) -> Edge {
     [a.min(b), a.max(b)]
 }
 
@@ -344,6 +405,57 @@ fn grid_cell(point: Point, origin: Point, size_px: f32) -> Cell {
 /// The cell and its eight neighbours.
 fn neighbourhood([x, y]: Cell) -> impl Iterator<Item = Cell> {
     (x - 1..=x + 1).flat_map(move |x| (y - 1..=y + 1).map(move |y| [x, y]))
+}
+
+/// A grid of square cells.
+struct Grid {
+    origin: Point,
+    cell_px: f32,
+}
+
+impl Grid {
+    /// A grid with about `cells` cells along the larger side of the bulk of `points`.
+    fn fitted(points: &[Point], cells: f32) -> Self {
+        let quantiles = |coordinate: fn(&Point) -> f32| {
+            let mut values: Vec<f32> = points.iter().map(coordinate).collect();
+            values.sort_by(f32::total_cmp);
+            let skip = (values.len() as f32 * GRID_OUTLIER_FRACTION) as usize;
+            let low = values.get(skip).copied().unwrap_or(0.0);
+            let high = values
+                .len()
+                .checked_sub(skip + 1)
+                .and_then(|index| values.get(index))
+                .copied()
+                .unwrap_or(0.0);
+            [low, high]
+        };
+        let [left, right] = quantiles(|point| point.x);
+        let [top, bottom] = quantiles(|point| point.y);
+        Self {
+            origin: Point::from_xy(left, top),
+            cell_px: ((right - left).max(bottom - top) / cells).max(JOIN_TOLERANCE_PX),
+        }
+    }
+
+    fn cell(&self, point: Point) -> Cell {
+        grid_cell(point, self.origin, self.cell_px)
+    }
+
+    /// The cells within the join tolerance of `point`: one, or up to four near a corner.
+    fn cells_near(&self, point: Point) -> impl Iterator<Item = Cell> + use<> {
+        let offset = Point::from_xy(JOIN_TOLERANCE_PX, JOIN_TOLERANCE_PX);
+        let [left, top] = self.cell(point - offset);
+        let [right, bottom] = self.cell(point + offset);
+        (left..=right).flat_map(move |x| (top..=bottom).map(move |y| [x, y]))
+    }
+
+    /// Whether `point` lies in `cell` or within the join tolerance of it.
+    fn is_near(&self, [x, y]: Cell, point: Point) -> bool {
+        let left = self.origin.x + x as f32 * self.cell_px - JOIN_TOLERANCE_PX;
+        let top = self.origin.y + y as f32 * self.cell_px - JOIN_TOLERANCE_PX;
+        let size = self.cell_px + 2.0 * JOIN_TOLERANCE_PX;
+        (left..left + size).contains(&point.x) && (top..top + size).contains(&point.y)
+    }
 }
 
 /// Progress of a segment across the grid lines of one axis, as fractions of its length.
@@ -374,34 +486,13 @@ impl Axis {
     }
 }
 
-/// A grid of square cells.
-struct Grid {
-    origin: Point,
-    cell_px: f32,
-}
-
-impl Grid {
-    fn cell(&self, point: Point) -> Cell {
-        grid_cell(point, self.origin, self.cell_px)
-    }
-
-    /// Whether `point` lies in `cell` or within the join tolerance of it.
-    fn is_near(&self, [x, y]: Cell, point: Point) -> bool {
-        let left = self.origin.x + x as f32 * self.cell_px - JOIN_TOLERANCE_PX;
-        let top = self.origin.y + y as f32 * self.cell_px - JOIN_TOLERANCE_PX;
-        let size = self.cell_px + 2.0 * JOIN_TOLERANCE_PX;
-        (left..left + size).contains(&point.x) && (top..top + size).contains(&point.y)
-    }
-}
-
 /// The cells the segment from `start` to `end` passes through.
 fn cells_along(start: Point, end: Point, grid: &Grid) -> Vec<Cell> {
     let [mut x, mut y] = grid.cell(start);
     let [end_x, end_y] = grid.cell(end);
     let steps = (end_x - x).unsigned_abs() + (end_y - y).unsigned_abs();
-    let (origin, size_px) = (grid.origin, grid.cell_px);
-    let mut along_x = Axis::new(end.x - start.x, start.x, x, origin.x, size_px);
-    let mut along_y = Axis::new(end.y - start.y, start.y, y, origin.y, size_px);
+    let mut along_x = Axis::new(end.x - start.x, start.x, x, grid.origin.x, grid.cell_px);
+    let mut along_y = Axis::new(end.y - start.y, start.y, y, grid.origin.y, grid.cell_px);
     let mut cells = vec![[x, y]];
     for _ in 0..steps {
         if along_x.next < along_y.next {
@@ -424,7 +515,7 @@ fn projection(point: Point, start: Point, end: Point) -> f32 {
 }
 
 /// The point where the segments `a`–`b` and `c`–`d` cross, away from their ends.
-fn crossing(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
+fn intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
     let r = b - a;
     let s = d - c;
     let denominator = r.x * s.y - r.y * s.x;
@@ -459,9 +550,9 @@ struct Edges {
 }
 
 impl<'a> Graph<'a> {
-    fn new(points: &'a [Point], segments: &[[Vertex; 2]]) -> Self {
+    fn new(points: &'a [Point], edges: &[Edge]) -> Self {
         let mut neighbours = vec![Vec::new(); points.len()];
-        for &[a, b] in segments {
+        for &[a, b] in edges {
             neighbours[a].push(b);
             neighbours[b].push(a);
         }
@@ -486,7 +577,7 @@ impl<'a> Graph<'a> {
     /// Removes the segments that lead to a dead end, repeatedly, and returns them.
     fn prune_branches(&mut self) -> Vec<Segment> {
         let mut degree: Vec<usize> = self.neighbours.iter().map(Vec::len).collect();
-        let mut removed: HashSet<[Vertex; 2]> = HashSet::new();
+        let mut removed: HashSet<Edge> = HashSet::new();
         let mut dead_ends: Vec<Vertex> = (0..self.points.len())
             .filter(|&vertex| degree[vertex] == 1)
             .collect();
@@ -526,38 +617,49 @@ impl<'a> Graph<'a> {
             })
             .collect();
         let component = self.components();
-        let mut of_edge: Vec<Vec<Face>> = self
+        let mut of_edge: Vec<Vec<Option<Face>>> = self
             .neighbours
             .iter()
-            .map(|list| vec![usize::MAX; list.len()])
+            .map(|list| vec![None; list.len()])
             .collect();
         let mut list: Vec<FaceLoop> = Vec::new();
         for start in 0..self.points.len() {
             for first in 0..self.neighbours[start].len() {
-                if of_edge[start][first] != usize::MAX {
+                if of_edge[start][first].is_some() {
                     continue;
                 }
                 let face = list.len();
-                let mut points = Vec::new();
+                let mut vertices = Vec::new();
                 let mut from = start;
                 let mut index = first;
-                while of_edge[from][index] == usize::MAX {
-                    of_edge[from][index] = face;
-                    points.push(self.points[from]);
+                while of_edge[from][index].is_none() {
+                    of_edge[from][index] = Some(face);
+                    vertices.push(from);
                     let to = self.neighbours[from][index];
                     let arrival = position[&[to, from]];
                     let count = self.neighbours[to].len();
                     index = (arrival + count - 1) % count;
                     from = to;
                 }
+                let points: Polyline = vertices.iter().map(|&v| self.points[v]).collect();
                 list.push(FaceLoop {
                     area: signed_area(&points),
                     bounds: Rect::from_points(&points),
                     component: component[start],
                     points,
+                    vertices,
                 });
             }
         }
+        let of_edge = of_edge
+            .into_iter()
+            .map(|faces| {
+                faces
+                    .into_iter()
+                    .map(|face| face.expect("every directed edge is on a face"))
+                    .collect()
+            })
+            .collect();
         Faces {
             list,
             of_edge,
@@ -567,18 +669,18 @@ impl<'a> Graph<'a> {
 
     /// The connected part of the graph each vertex belongs to, numbered from zero.
     fn components(&self) -> Vec<usize> {
-        let mut component = vec![usize::MAX; self.points.len()];
+        let mut component: Vec<Option<usize>> = vec![None; self.points.len()];
         let mut count = 0;
         for start in 0..self.points.len() {
-            if component[start] != usize::MAX {
+            if component[start].is_some() {
                 continue;
             }
             let mut stack = vec![start];
-            component[start] = count;
+            component[start] = Some(count);
             while let Some(vertex) = stack.pop() {
                 for &other in &self.neighbours[vertex] {
-                    if component[other] == usize::MAX {
-                        component[other] = count;
+                    if component[other].is_none() {
+                        component[other] = Some(count);
                         stack.push(other);
                     }
                 }
@@ -586,6 +688,9 @@ impl<'a> Graph<'a> {
             count += 1;
         }
         component
+            .into_iter()
+            .map(|component| component.expect("every vertex is visited"))
+            .collect()
     }
 
     /// Every edge once, as a wall where material is on one side only and as a slit where it is
@@ -615,16 +720,17 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// An edge from one face to a neighbouring one.
+/// A step from a face to a neighbouring one, across an edge.
 #[derive(Clone, Copy)]
-struct Crossing {
+struct Step {
     face: Face,
-    /// Whether material changes across it.
+    /// Whether material changes across the edge.
     flips: bool,
 }
 
 /// The boundary walk of one face.
 struct FaceLoop {
+    vertices: Vec<Vertex>,
     points: Polyline,
     /// Signed area in square SVG pixels.
     area: f32,
@@ -650,59 +756,56 @@ impl Faces {
         ]
     }
 
-    /// Whether each face is material, from the cut lines between it and the outside.
+    /// The outer face of each connected part with edges: the one enclosing the largest area.
+    fn outer_faces(&self) -> Vec<Face> {
+        let mut outer: HashMap<usize, Face> = HashMap::new();
+        for (face, face_loop) in self.list.iter().enumerate() {
+            let largest = outer.entry(face_loop.component).or_insert(face);
+            if face_loop.area.abs() > self.list[*largest].area.abs() {
+                *largest = face;
+            }
+        }
+        let mut outer: Vec<Face> = outer.into_values().collect();
+        outer.sort_unstable();
+        outer
+    }
+
+    /// Whether each face is material, from the flipping edges between it and the outside.
     fn classify(
         &self,
         graph: &Graph,
-        flips: &HashSet<[Vertex; 2]>,
+        outer: &[Face],
+        flips: &HashSet<Edge>,
+        grid: Grid,
         work: &mut Work,
     ) -> Result<Vec<bool>, TooComplex> {
-        let outer = self.outer_faces();
-        let relative = self.parity_in_components(graph, &outer, flips);
-        let mut order: Vec<usize> = (0..outer.len()).collect();
-        let outer_area = |component: &usize| self.list[outer[*component]].area.abs();
-        order.sort_by(|a, b| outer_area(b).total_cmp(&outer_area(a)));
-        let mut members: Vec<Vec<Face>> = vec![Vec::new(); outer.len()];
+        let relative = self.parity_in_components(graph, outer, flips);
+        let mut order = outer.to_vec();
+        order.sort_by(|a, b| {
+            let area = |face: &Face| self.list[*face].area.abs();
+            area(b).total_cmp(&area(a))
+        });
+        let mut members: HashMap<usize, Vec<Face>> = HashMap::new();
         for (face, face_loop) in self.list.iter().enumerate() {
-            members[face_loop.component].push(face);
+            members.entry(face_loop.component).or_default().push(face);
         }
 
-        let bounds = self
-            .list
-            .iter()
-            .filter_map(|face| face.bounds)
-            .reduce(union);
         let mut is_material = vec![false; self.list.len()];
-        let mut grid = FaceGrid::new(bounds);
-        for component in order {
+        let mut placed = FaceGrid::new(grid);
+        for outer_face in order {
             // Connected parts share no vertex, so this point is strictly inside or outside the
             // faces of the others.
-            let sample = self.list[outer[component]].points[0];
-            let parent = grid.innermost(sample, &self.list, work)?;
+            let sample = self.list[outer_face].points[0];
+            let parent = placed.innermost(sample, &self.list, work)?;
             let around = parent.is_some_and(|face| is_material[face]);
-            for &face in &members[component] {
+            for &face in &members[&self.list[outer_face].component] {
                 is_material[face] = around != relative[face];
-                if face != outer[component] {
-                    grid.insert(face, &self.list[face], work)?;
+                if face != outer_face {
+                    placed.insert(face, &self.list[face], work)?;
                 }
             }
         }
         Ok(is_material)
-    }
-
-    /// The outer face of each connected part: the one enclosing the largest area.
-    fn outer_faces(&self) -> Vec<Face> {
-        let mut outer: Vec<Face> = Vec::new();
-        for (face, face_loop) in self.list.iter().enumerate() {
-            let component = face_loop.component;
-            if outer.len() <= component {
-                outer.resize(component + 1, face);
-            }
-            if face_loop.area.abs() > self.list[outer[component]].area.abs() {
-                outer[component] = face;
-            }
-        }
-        outer
     }
 
     /// Whether each face differs in material from the outer face of its connected part: whether
@@ -711,14 +814,14 @@ impl Faces {
         &self,
         graph: &Graph,
         outer: &[Face],
-        flips: &HashSet<[Vertex; 2]>,
+        flips: &HashSet<Edge>,
     ) -> Vec<bool> {
-        let mut across: Vec<Vec<Crossing>> = vec![Vec::new(); self.list.len()];
+        let mut steps: Vec<Vec<Step>> = vec![Vec::new(); self.list.len()];
         for (vertex, list) in graph.neighbours.iter().enumerate() {
             for &other in list {
                 let [left, right] = self.sides(vertex, other);
                 if left != right {
-                    across[left].push(Crossing {
+                    steps[left].push(Step {
                         face: right,
                         flips: flips.contains(&edge_key(vertex, other)),
                     });
@@ -732,10 +835,10 @@ impl Faces {
         }
         while let Some(face) = queue.pop_front() {
             let here = parity[face].expect("faces are queued once reached");
-            for crossing in &across[face] {
-                if parity[crossing.face].is_none() {
-                    parity[crossing.face] = Some(here != crossing.flips);
-                    queue.push_back(crossing.face);
+            for step in &steps[face] {
+                if parity[step.face].is_none() {
+                    parity[step.face] = Some(here != step.flips);
+                    queue.push_back(step.face);
                 }
             }
         }
@@ -747,11 +850,14 @@ impl Faces {
 
     /// The loops whose winding interior is the material: each face whose material differs from
     /// the region around its connected part, wound to add or take it away.
-    fn material(&self, is_material: &[bool]) -> Vec<Polyline> {
-        let outer = self.outer_faces();
+    fn material(&self, outer: &[Face], is_material: &[bool]) -> Vec<Polyline> {
+        let outer_of: HashMap<usize, Face> = outer
+            .iter()
+            .map(|&face| (self.list[face].component, face))
+            .collect();
         let mut material = Vec::new();
         for (face, face_loop) in self.list.iter().enumerate() {
-            let outer_face = outer[face_loop.component];
+            let outer_face = outer_of[&face_loop.component];
             if face == outer_face || is_material[face] == is_material[outer_face] {
                 continue;
             }
@@ -766,27 +872,25 @@ impl Faces {
     }
 }
 
-/// The bounded faces placed so far, on a grid over all the cuts.
+/// The bounded faces placed so far, on a grid, with their edges by grid row so that a point is
+/// tested against the edges of its row only.
 struct FaceGrid {
     grid: Grid,
+    /// Faces spanning a few cells, in each cell they cover.
     cells: HashMap<Cell, Vec<Face>>,
+    /// Faces spanning more cells.
+    large: Vec<Face>,
+    /// The edges of each placed face, as the index of their first point, by grid row.
+    rows: HashMap<Face, HashMap<i64, Vec<usize>>>,
 }
 
 impl FaceGrid {
-    fn new(bounds: Option<Rect>) -> Self {
-        let grid = match bounds {
-            Some(bounds) => Grid {
-                origin: Point::from_xy(bounds.left(), bounds.top()),
-                cell_px: (bounds.width().max(bounds.height()) / GRID_CELLS).max(JOIN_TOLERANCE_PX),
-            },
-            None => Grid {
-                origin: Point::zero(),
-                cell_px: JOIN_TOLERANCE_PX,
-            },
-        };
+    fn new(grid: Grid) -> Self {
         Self {
             grid,
             cells: HashMap::new(),
+            large: Vec::new(),
+            rows: HashMap::new(),
         }
     }
 
@@ -802,12 +906,29 @@ impl FaceGrid {
         let corner = |x: f32, y: f32| self.grid.cell(Point::from_xy(x, y));
         let [left, top] = corner(bounds.left(), bounds.top());
         let [right, bottom] = corner(bounds.right(), bounds.bottom());
-        work.add(((right - left + 1) * (bottom - top + 1)) as usize)?;
-        for x in left..=right {
-            for y in top..=bottom {
-                self.cells.entry([x, y]).or_default().push(face);
+        let covered = ((right - left + 1) * (bottom - top + 1)) as usize;
+        if covered > MAX_FACE_CELLS {
+            self.large.push(face);
+        } else {
+            work.add(covered)?;
+            for x in left..=right {
+                for y in top..=bottom {
+                    self.cells.entry([x, y]).or_default().push(face);
+                }
             }
         }
+        let points = &face_loop.points;
+        let mut rows: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (index, a) in points.iter().enumerate() {
+            let b = points[(index + 1) % points.len()];
+            let [_, first] = self.grid.cell(Point::from_xy(a.x, a.y.min(b.y)));
+            let [_, last] = self.grid.cell(Point::from_xy(a.x, a.y.max(b.y)));
+            work.add((last - first + 1) as usize)?;
+            for row in first..=last {
+                rows.entry(row).or_default().push(index);
+            }
+        }
+        self.rows.insert(face, rows);
         Ok(())
     }
 
@@ -819,35 +940,41 @@ impl FaceGrid {
         work: &mut Work,
     ) -> Result<Option<Face>, TooComplex> {
         let cell = self.grid.cell(point);
-        let Some(candidates) = self.cells.get(&cell) else {
-            return Ok(None);
-        };
-        let mut innermost: Option<Face> = None;
-        for &face in candidates {
-            let face_loop = &faces[face];
-            let in_bounds = face_loop.bounds.is_some_and(|bounds| {
-                (bounds.left()..=bounds.right()).contains(&point.x)
-                    && (bounds.top()..=bounds.bottom()).contains(&point.y)
-            });
-            let is_smaller =
-                innermost.is_none_or(|best| face_loop.area.abs() < faces[best].area.abs());
-            if !(in_bounds && is_smaller) {
-                continue;
-            }
-            work.add(face_loop.points.len())?;
-            if contains(&face_loop.points, point) {
-                innermost = Some(face);
+        let local = self.cells.get(&cell).map(Vec::as_slice).unwrap_or_default();
+        let mut candidates: Vec<Face> = local
+            .iter()
+            .chain(&self.large)
+            .copied()
+            .filter(|&face| {
+                faces[face].bounds.is_some_and(|bounds| {
+                    (bounds.left()..=bounds.right()).contains(&point.x)
+                        && (bounds.top()..=bounds.bottom()).contains(&point.y)
+                })
+            })
+            .collect();
+        work.add(candidates.len())?;
+        candidates.sort_by(|a, b| faces[*a].area.abs().total_cmp(&faces[*b].area.abs()));
+        for face in candidates {
+            let row = self.rows[&face]
+                .get(&cell[1])
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            work.add(row.len())?;
+            if contains(&faces[face].points, row, point) {
+                return Ok(Some(face));
             }
         }
-        Ok(innermost)
+        Ok(None)
     }
 }
 
-/// Whether the closed polyline encloses `point`, by the even-odd rule.
-fn contains(points: &[Point], point: Point) -> bool {
-    let previous = points.iter().cycle().skip(points.len() - 1);
+/// Whether the closed polyline encloses `point`, by the even-odd rule, given the edges (as the
+/// index of their first point) that may cross the horizontal line through it.
+fn contains(points: &[Point], edges: &[usize], point: Point) -> bool {
     let mut inside = false;
-    for (a, b) in points.iter().zip(previous) {
+    for &index in edges {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
         if (a.y > point.y) != (b.y > point.y) {
             let x = a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x);
             if point.x < x {
@@ -856,16 +983,6 @@ fn contains(points: &[Point], point: Point) -> bool {
         }
     }
     inside
-}
-
-fn union(a: Rect, b: Rect) -> Rect {
-    Rect::from_ltrb(
-        a.left().min(b.left()),
-        a.top().min(b.top()),
-        a.right().max(b.right()),
-        a.bottom().max(b.bottom()),
-    )
-    .expect("the union of two valid rectangles is valid")
 }
 
 /// Signed area enclosed by a closed polyline, in square SVG pixels.
@@ -1078,6 +1195,72 @@ mod tests {
         let total: f32 =
             joined.material.iter().map(|l| signed_area(l)).sum::<f32>() / (PX_PER_MM * PX_PER_MM);
         assert!((total.abs() - (900.0 - 50.0)).abs() < 0.1, "{total}");
+    }
+
+    fn total_area_mm2(joined: &Joined) -> f32 {
+        joined
+            .material
+            .iter()
+            .map(|l| signed_area(l))
+            .sum::<f32>()
+            .abs()
+            / (PX_PER_MM * PX_PER_MM)
+    }
+
+    #[test]
+    fn jigsaw_lines_divide_without_making_holes() {
+        let mut cuts = Cuts::default();
+        cuts.add(&square(0.0, 0.0, 40.0), Closure::Closed);
+        for i in 1..4 {
+            let at = 10.0 * i as f32;
+            cuts.add(&[mm(at, 0.0), mm(at, 40.0)], Closure::Open);
+            cuts.add(&[mm(0.0, at), mm(40.0, at)], Closure::Open);
+        }
+        let joined = cuts.join().unwrap();
+        assert_eq!(joined.material.len(), 16);
+        assert!((total_area_mm2(&joined) - 1600.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_grid_of_lines_is_all_pieces() {
+        let mut cuts = Cuts::default();
+        for i in 0..4 {
+            let at = 10.0 * i as f32;
+            cuts.add(&[mm(at, 0.0), mm(at, 30.0)], Closure::Open);
+            cuts.add(&[mm(0.0, at), mm(30.0, at)], Closure::Open);
+        }
+        let joined = cuts.join().unwrap();
+        assert_eq!(joined.material.len(), 9);
+        assert!((total_area_mm2(&joined) - 900.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn holes_drawn_as_lines_are_holes() {
+        let mut cuts = Cuts::default();
+        lines(&mut cuts, &square(0.0, 0.0, 30.0));
+        lines(&mut cuts, &square(10.0, 10.0, 10.0));
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 800.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_loop_drawn_twice_round_counts_once() {
+        let mut cuts = Cuts::default();
+        cuts.add(&square(0.0, 0.0, 30.0), Closure::Closed);
+        let mut twice = square(10.0, 10.0, 10.0);
+        twice.extend(square(10.0, 10.0, 10.0));
+        cuts.add(&twice, Closure::Closed);
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 800.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_notch_on_an_outline_drawn_as_lines_is_a_notch() {
+        let mut cuts = Cuts::default();
+        lines(&mut cuts, &square(0.0, 0.0, 30.0));
+        cuts.add(
+            &[mm(10.0, 0.0), mm(20.0, 0.0), mm(20.0, 5.0), mm(10.0, 5.0)],
+            Closure::Closed,
+        );
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 850.0).abs() < 0.5);
     }
 
     #[test]

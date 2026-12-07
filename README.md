@@ -27,11 +27,14 @@ Strokes in any other colour are drawn as cuts, and fills in any other colour as 
 
 The cuts are joined into one graph: ends closer than 0.1 mm meet, and cuts are split where they
 cross or where one ends on another, so outlines can be written in one path, as separate segments
-(as many DXF conversions do), with duplicates, or with edges shared by neighbouring parts. A
-region is material when an odd number of cuts separates it from the outside: a part, a part inside
-a hole of a part, and so on. An edge drawn by two different closed cuts does not count, as in the
-even-odd rule, so a rectangle drawn on the edge of an outline is a notch. Cuts that enclose nothing
-(living hinges) are drawn as slits.
+(as many DXF conversions do), with duplicates, or with edges shared by neighbouring parts.
+
+Material changes across the closed cuts, each counted once however often it is drawn, and across
+the outer boundary of each group of connected cuts drawn partly as open lines (an outline or a hole
+written as separate segments). An edge on two of these does not change it, as in the even-odd
+rule: a rectangle drawn on the edge of an outline is a notch, and two overlapping closed shapes
+leave a hole where they overlap. Other open cuts divide the material into pieces without changing
+it, like the lines of a jigsaw puzzle; those that enclose nothing (living hinges) are slits.
 
 When a score, slit or engrave lies entirely outside every part (calibration and test files,
 labels on the offcut), or nothing is cut out, the sheet is drawn as a plain board around all the

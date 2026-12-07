@@ -46,6 +46,8 @@ const SEAM_PX: f32 = 0.5;
 const MATERIAL_PASSES: f32 = 4.0;
 /// Cost of a wall pixel next to a pixel of a large fill: walls are many small paths.
 const WALL_COST: f32 = 6.0;
+/// Cost of building and filling one wall besides its pixels, in wall pixels.
+const WALL_OVERHEAD_PX: f32 = 300.0;
 /// Cost of a line pixel next to a pixel of a large fill: each line is stroked into a path first.
 const LINE_COST: f32 = 17.0;
 /// Most drawing work, in pixels of a large fill, overlaps counted each time: about two seconds.
@@ -417,8 +419,10 @@ fn draw_cost(
     };
     let wall_cost: f32 = walls
         .iter()
-        .filter_map(|wall| Rect::from_points(&wall.corners))
-        .map(|bounds| bounds.height() + bounds.width() * bounds.height())
+        .filter_map(|wall| {
+            let bounds = Rect::from_points(&wall.corners)?;
+            Some(WALL_OVERHEAD_PX + bounds.height() + quad_area(&wall.corners))
+        })
         .sum();
     let engrave_cost: f32 = sheet.engraves.iter().map(|e| fill_cost(&e.path)).sum();
     let line_cost: f32 = lines
@@ -437,6 +441,13 @@ fn draw_cost(
         + wall_cost * WALL_COST
         + engrave_cost
         + line_cost * LINE_COST
+}
+
+/// Area of a quadrilateral, in square thumbnail pixels.
+fn quad_area(corners: &[Point; 4]) -> f32 {
+    let [a, b, c, d] = *corners;
+    let diagonals = (c - a, d - b);
+    (diagonals.0.x * diagonals.1.y - diagonals.0.y * diagonals.1.x).abs() / 2.0
 }
 
 /// Draws the walls in order. Walls facing away from the viewer are hidden by the top face, which

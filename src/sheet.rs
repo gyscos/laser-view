@@ -119,7 +119,7 @@ impl Sheet {
             .iter()
             .map(|engrave| engrave.path.bounds())
             .chain(point_bounds)
-            .reduce(|a, b| union(&a, &b))
+            .reduce(union)
     }
 }
 
@@ -192,10 +192,11 @@ fn too_many_points() -> Error {
 fn point_bounds<'a>(points: impl Iterator<Item = &'a Point>) -> Option<Rect> {
     points
         .filter_map(|point| Rect::from_ltrb(point.x, point.y, point.x, point.y))
-        .reduce(|a, b| union(&a, &b))
+        .reduce(union)
 }
 
-fn union(a: &Rect, b: &Rect) -> Rect {
+/// The smallest rectangle holding both.
+pub fn union(a: Rect, b: Rect) -> Rect {
     Rect::from_ltrb(
         a.left().min(b.left()),
         a.top().min(b.top()),
