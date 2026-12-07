@@ -1,7 +1,10 @@
 //! Previews of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores.
 
+mod attributes;
+mod colour;
 mod config;
 mod cuts;
+mod palette;
 mod render;
 mod sheet;
 mod thickness;
@@ -13,7 +16,9 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+use crate::colour::Colour;
 use crate::config::Config;
+use crate::palette::Palette;
 use crate::sheet::Sheet;
 use crate::thickness::Thickness;
 
@@ -24,14 +29,18 @@ const MAX_SIZE_PX: i64 = 8192;
 const MAX_FILE_BYTES: u64 = 16 << 20;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    after_help = "Colours are written \"#rrggbb\" or \"#rgb\". The data-laser-*-colour attributes \
+                  of a file's root <svg> take precedence over the colour options."
+)]
 struct Args {
     /// Length of the larger side of the image, in pixels.
     #[arg(short, long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..=MAX_SIZE_PX))]
     size: u32,
     /// Configuration file mapping colours to laser operations. Defaults to
-    /// `$XDG_CONFIG_HOME/laser-view/config.toml`, then
-    /// `/usr/local/etc/laser-view/config.toml`, then the built-in colour standard.
+    /// `$XDG_CONFIG_HOME/laser-view/config.toml`, then the built-in colour standard.
     #[arg(short, long)]
     config: Option<PathBuf>,
     /// Print the default configuration, a template for a configuration file, and exit.
@@ -43,6 +52,40 @@ struct Args {
     /// PNG file to write.
     #[arg(required_unless_present = "print_default_config")]
     output: Option<PathBuf>,
+    #[command(flatten)]
+    palette: PaletteArgs,
+}
+
+#[derive(clap::Args)]
+#[command(next_help_heading = "Colours")]
+struct PaletteArgs {
+    /// Colour of the sheet.
+    #[arg(long, value_name = "COLOUR", default_value_t = Palette::WOOD.material)]
+    material_colour: Colour,
+    /// Colour of the cut edges: charred on wood.
+    #[arg(long, value_name = "COLOUR", default_value_t = Palette::WOOD.edge)]
+    edge_colour: Colour,
+    /// Colour of the engraves.
+    #[arg(long, value_name = "COLOUR", default_value_t = Palette::WOOD.engrave)]
+    engrave_colour: Colour,
+    /// Colour of the scores.
+    #[arg(long, value_name = "COLOUR", default_value_t = Palette::WOOD.score)]
+    score_colour: Colour,
+    /// Colour of the cuts that leave no hole (slits, living hinges), and of the cuts on a board.
+    #[arg(long, value_name = "COLOUR", default_value_t = Palette::WOOD.slit)]
+    slit_colour: Colour,
+}
+
+impl PaletteArgs {
+    fn palette(&self) -> Palette {
+        Palette {
+            material: self.material_colour,
+            edge: self.edge_colour,
+            engrave: self.engrave_colour,
+            score: self.score_colour,
+            slit: self.slit_colour,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -65,10 +108,13 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         unreachable!("clap requires the input and output without --print-default-config");
     };
     let config = Config::load(args.config.as_deref())?;
-    let pixmap = draw_file(input, &config, args.size).map_err(|source| FileError {
-        path: input.clone(),
-        source,
-    })?;
+    let pixmap =
+        draw_file(input, &config, args.palette.palette(), args.size).map_err(|source| {
+            FileError {
+                path: input.clone(),
+                source,
+            }
+        })?;
     pixmap.save_png(output).map_err(|source| FileError {
         path: output.clone(),
         source: source.into(),
@@ -76,10 +122,12 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Draws the SVG file at `input` with its larger side `size_px` long.
+/// Draws the SVG file at `input` with its larger side `size_px` long, in the colours of `palette`
+/// except those the file sets.
 fn draw_file(
     input: &Path,
     config: &Config,
+    palette: Palette,
     size_px: u32,
 ) -> Result<tiny_skia::Pixmap, Box<dyn Error>> {
     let mut data = Vec::new();
@@ -97,11 +145,14 @@ fn draw_file(
             ..roxmltree::ParsingOptions::default()
         },
     )?;
-    let thickness = Thickness::of_file(input, xml.root_element())?;
+    let svg = xml.root_element();
+    attributes::check(svg)?;
+    let thickness = Thickness::of_file(input, svg)?;
+    let palette = palette.with_attributes(svg)?;
     let tree = usvg::Tree::from_xmltree(&xml, &svg_options())?;
     drop(xml);
     let sheet = Sheet::from_tree(&tree, config)?;
-    Ok(render::draw(&sheet, thickness.mm(), size_px)?)
+    Ok(render::draw(&sheet, thickness.mm(), palette, size_px)?)
 }
 
 /// An error about a file.
@@ -132,5 +183,41 @@ fn svg_options() -> usvg::Options<'static> {
             resolve_string: Box::new(|_, _| None),
         },
         ..usvg::Options::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn arguments_are_consistent() {
+        Args::command().debug_assert();
+    }
+
+    #[test]
+    fn colours_default_to_wood() {
+        let args = Args::try_parse_from(["laser-view", "in.svg", "out.png"]).unwrap();
+        assert_eq!(args.palette.palette(), Palette::WOOD);
+    }
+
+    #[test]
+    fn colours_are_set_one_by_one() {
+        let args = Args::try_parse_from([
+            "laser-view",
+            "--edge-colour=#123",
+            "--engrave-colour",
+            "#f0f0f0",
+            "in.svg",
+            "out.png",
+        ])
+        .unwrap();
+        let palette = args.palette.palette();
+        assert_eq!(palette.edge, Colour::rgb(0x11, 0x22, 0x33));
+        assert_eq!(palette.engrave, Colour::rgb(0xf0, 0xf0, 0xf0));
+        assert_eq!(palette.material, Palette::WOOD.material);
+        assert!(Args::try_parse_from(["laser-view", "--score-colour=red", "a", "b"]).is_err());
     }
 }

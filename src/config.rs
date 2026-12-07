@@ -4,7 +4,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use usvg::{Color, Paint};
+use usvg::Paint;
+
+use crate::colour::Colour;
 
 /// The default configuration, which is also the documented template.
 pub const DEFAULT_TOML: &str = include_str!("../data/config.toml");
@@ -12,9 +14,6 @@ pub const DEFAULT_TOML: &str = include_str!("../data/config.toml");
 /// Configuration file read when `--config` is not given, relative to the user configuration
 /// directory (`$XDG_CONFIG_HOME`, or `~/.config`).
 const USER_FILE: &str = "laser-view/config.toml";
-/// Configuration file read when the user has none. Sandboxed thumbnailers (GNOME) see `/usr` but
-/// neither `/etc` nor the home directory, so it lives under `/usr/local`.
-pub const SYSTEM_FILE: &str = "/usr/local/etc/laser-view/config.toml";
 
 /// What the laser does along a stroke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -84,38 +83,6 @@ struct FillOverrides {
     other: Option<FillOperation>,
 }
 
-/// An SVG colour written `#rrggbb` or `#rgb`.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[serde(try_from = "String")]
-pub struct Colour(Color);
-
-impl TryFrom<String> for Colour {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, Self::Error> {
-        let invalid = || format!("invalid colour {text:?}: expected \"#rrggbb\" or \"#rgb\"");
-        let hex = text
-            .strip_prefix('#')
-            .filter(|hex| hex.chars().all(|digit| digit.is_ascii_hexdigit()))
-            .ok_or_else(invalid)?;
-        let digits: String = match hex.len() {
-            6 => hex.to_string(),
-            3 => hex.chars().flat_map(|digit| [digit, digit]).collect(),
-            _ => return Err(invalid()),
-        };
-        let channel =
-            |start: usize| u8::from_str_radix(&digits[start..start + 2], 16).map_err(|_| invalid());
-        Ok(Self(Color::new_rgb(channel(0)?, channel(2)?, channel(4)?)))
-    }
-}
-
-impl fmt::Display for Colour {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Color { red, green, blue } = self.0;
-        write!(f, "#{red:02x}{green:02x}{blue:02x}")
-    }
-}
-
 #[derive(Debug)]
 pub enum Error {
     Read {
@@ -167,24 +134,21 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Reads the configuration at `path`, or else the user's, or else the system one, or else
-    /// uses the default. Only an explicit `path` has to exist.
+    /// Reads the configuration at `path`, or else the user's, or else uses the default. Only an
+    /// explicit `path` has to exist.
     pub fn load(path: Option<&Path>) -> Result<Self, Error> {
         if let Some(path) = path {
             let text = read(path)?;
             return Self::from_toml(&text, &path.display().to_string());
         }
-        for path in [user_file(), Some(PathBuf::from(SYSTEM_FILE))]
-            .into_iter()
-            .flatten()
-        {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => return Self::from_toml(&text, &path.display().to_string()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) => return Err(Error::Read { path, source }),
-            }
+        let Some(path) = user_file() else {
+            return Ok(Self::default());
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Self::from_toml(&text, &path.display().to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(source) => Err(Error::Read { path, source }),
         }
-        Ok(Self::default())
     }
 
     /// Parses `text`, read from `origin`, over the default configuration: keys it leaves out keep
@@ -235,7 +199,7 @@ impl Config {
                 operation: StrokeOperation::Ignore,
             },
         ];
-        operation_of(Colour(*colour), &listed, rules.other)
+        operation_of(Colour::from(*colour), &listed, rules.other)
     }
 
     pub fn fill_operation(&self, paint: &Paint) -> FillOperation {
@@ -253,7 +217,7 @@ impl Config {
                 operation: FillOperation::Ignore,
             },
         ];
-        operation_of(Colour(*colour), &listed, rules.other)
+        operation_of(Colour::from(*colour), &listed, rules.other)
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -332,6 +296,8 @@ fn user_file() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use usvg::Color;
+
     use super::*;
 
     fn colour(red: u8, green: u8, blue: u8) -> Paint {

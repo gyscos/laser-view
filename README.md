@@ -80,16 +80,73 @@ from score to cut:
 cut = ["#ff0000", "#00a000", "#0000ff"]
 ```
 
-The first of these files that exists is used:
+The file given with `--config` is used, or else `$XDG_CONFIG_HOME/laser-view/config.toml`
+(`~/.config/...`) if it exists. A configuration error (unknown key, invalid colour, a colour
+listed under two operations) makes every thumbnail fail with a message on stderr, rather than
+drawing with colours you did not mean.
 
-1. the file given with `--config`;
-2. `$XDG_CONFIG_HOME/laser-view/config.toml` (`~/.config/...`);
-3. `/usr/local/etc/laser-view/config.toml`.
+## Preview colours
 
-GNOME runs thumbnailers in a sandbox that hides the home directory and `/etc`, so GNOME Files only
-sees the last one. A configuration error (unknown key, invalid colour, a colour listed under two
-operations) makes every thumbnail fail with a message on stderr, rather than drawing with colours
-you did not mean.
+The sheet is drawn as plywood by default. Options set each colour, written `#rrggbb` or `#rgb`:
+
+| Option | Default | Colour of |
+|---|---|---|
+| `--material-colour` | `#dcb68a` | the sheet |
+| `--edge-colour` | `#6a452a` | the cut edges (charred on wood) |
+| `--engrave-colour` | `#7a5233` | the engraves |
+| `--score-colour` | `#4a2f1c` | the scores |
+| `--slit-colour` | `#2e1d12` | the cuts that leave no hole (slits, living hinges), and the cuts on a board |
+
+For black acrylic, with frosted engraves and scores and no burn marks:
+
+```sh
+laser-view --material-colour '#222226' --edge-colour '#4a4a52' --engrave-colour '#b8b8bc' \
+  --score-colour '#8a8a90' --slit-colour '#9a9aa0' part.laser.svg part.png
+```
+
+A file can set its own colours with attributes on its root `<svg>`, named after the options:
+`data-laser-material-colour`, `data-laser-edge-colour`, `data-laser-engrave-colour`,
+`data-laser-score-colour` and `data-laser-slit-colour`. They take precedence over the options; the
+colours a file leaves out come from the options, so a file that should look the same everywhere
+sets all five:
+
+```svg
+<svg ... data-laser-thickness="3" data-laser-material-colour="#c8202a"
+  data-laser-edge-colour="#e8505a" data-laser-engrave-colour="#f2c4c6"
+  data-laser-score-colour="#eaa0a4" data-laser-slit-colour="#701015">
+```
+
+A value that is not a colour, or a `data-laser-` attribute that is none of these nor
+`data-laser-thickness` (such as `data-laser-material-color`), is an error.
+
+## Customizing the thumbnails
+
+File managers run the command of the `.thumbnailer` file, so options go on its `Exec` line, as
+with other thumbnailers. Copy the installed one into your own data directory, where it takes
+precedence and survives upgrades:
+
+```sh
+mkdir -p ~/.local/share/thumbnailers
+cp /usr/share/thumbnailers/laser-view.thumbnailer ~/.local/share/thumbnailers/
+```
+
+then add the options. Quote each one, as the desktop entry format asks for values holding `#`;
+unquoted, a colour given as a separate word (`--material-colour #222226`) starts a comment that
+drops the rest of the line:
+
+```ini
+[Thumbnailer Entry]
+TryExec=laser-view
+Exec=timeout 30 laser-view "--material-colour=#222226" "--edge-colour=#4a4a52" --size %s %i %o
+MimeType=image/x-laser-svg;
+```
+
+GNOME runs thumbnailers in a sandbox that only shows them `/usr`, so it ignores
+`~/.config/laser-view/config.toml`. To change which colours mean which operation in GNOME Files,
+put the configuration file under `/usr`, such as `/usr/local/etc/laser-view/config.toml`, and
+name it on the `Exec` line: `"--config=/usr/local/etc/laser-view/config.toml"`.
+
+Thumbnails are cached: delete them from `~/.cache/thumbnails` to see the new ones.
 
 ## Sheet thickness
 

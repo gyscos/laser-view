@@ -9,7 +9,9 @@ use tiny_skia::{
     Transform,
 };
 
+use crate::colour::Colour;
 use crate::cuts::Segment;
+use crate::palette::Palette;
 use crate::sheet::{Closure, PX_PER_MM, Sheet, polyline_path, subpath_path};
 
 /// Rotation of the sheet about the vertical axis, in degrees.
@@ -53,13 +55,12 @@ const LINE_COST: f32 = 17.0;
 /// Most drawing work, in pixels of a large fill, overlaps counted each time: about two seconds.
 const MAX_DRAW_COST_PX: f32 = 1e9;
 
-const WOOD: [u8; 3] = [0xdc, 0xb6, 0x8a];
-const CHARRED_EDGE: [u8; 3] = [0x6a, 0x45, 0x2a];
-const RIM: [u8; 4] = [0x5c, 0x3b, 0x24, 0x90];
-const ENGRAVE: [u8; 3] = [0x7a, 0x52, 0x33];
-const SCORE: [u8; 3] = [0x4a, 0x2f, 0x1c];
-const SLIT: [u8; 3] = [0x2e, 0x1d, 0x12];
-const SHADOW: [u8; 4] = [0x00, 0x00, 0x00, 0x30];
+/// Shade of the rim drawn along the top of the cut edges, relative to the edge colour.
+const RIM_SHADE: f32 = 0.86;
+/// Opacity of the rim.
+const RIM_ALPHA: u8 = 0x90;
+const SHADOW: Colour = Colour::rgb(0, 0, 0);
+const SHADOW_ALPHA: u8 = 0x30;
 /// Direction of the light on the walls, in the rotated plane (y towards the viewer).
 const LIGHT: Point = Point { x: -0.45, y: 0.89 };
 /// Brightness of a wall facing away from the light.
@@ -190,13 +191,19 @@ impl Camera {
     }
 }
 
-/// Draws the sheet cut from material `thickness_mm` thick, with its larger side `size_px` long.
-pub fn draw(sheet: &Sheet, thickness_mm: f32, size_px: u32) -> Result<Pixmap, Error> {
+/// Draws the sheet cut from material `thickness_mm` thick, in the colours of `palette`, with its
+/// larger side `size_px` long.
+pub fn draw(
+    sheet: &Sheet,
+    thickness_mm: f32,
+    palette: Palette,
+    size_px: u32,
+) -> Result<Pixmap, Error> {
     let layout = layout(sheet)?;
     let material = layout.material();
     let camera = Camera::fit(material, thickness_mm, size_px).ok_or(Error::Projection)?;
     let walls = walls(&camera, layout.walls());
-    let lines = lines(sheet, &layout);
+    let lines = lines(sheet, &layout, palette);
     let cost = draw_cost(&camera, material, &walls, sheet, &lines);
     if cost > MAX_DRAW_COST_PX {
         return Err(Error::TooComplex);
@@ -208,20 +215,20 @@ pub fn draw(sheet: &Sheet, thickness_mm: f32, size_px: u32) -> Result<Pixmap, Er
 
     pixmap.fill_path(
         material,
-        &paint(SHADOW),
+        &paint(SHADOW, SHADOW_ALPHA),
         FillRule::Winding,
         camera.shadow,
         None,
     );
-    draw_walls(&mut pixmap, walls);
+    draw_walls(&mut pixmap, walls, palette.edge);
     pixmap.fill_path(
         material,
-        &paint_rgb(WOOD),
+        &opaque(palette.material),
         FillRule::Winding,
         camera.top,
         None,
     );
-    draw_on_top(&mut pixmap, &camera, sheet, material, lines)?;
+    draw_on_top(&mut pixmap, &camera, sheet, material, palette, lines)?;
     Ok(pixmap)
 }
 
@@ -366,25 +373,25 @@ fn wall(camera: &Camera, yaw: &Transform, a: Point, b: Point) -> Option<Wall> {
 /// A set of lines drawn on the top face.
 struct Lines {
     path: Option<Path>,
-    colour: [u8; 3],
+    colour: Colour,
 }
 
 /// The scores and slits, and on a board the cuts.
-fn lines(sheet: &Sheet, layout: &Layout) -> Vec<Lines> {
+fn lines(sheet: &Sheet, layout: &Layout, palette: Palette) -> Vec<Lines> {
     let mut lines = vec![
         Lines {
             path: subpath_path(&sheet.scores),
-            colour: SCORE,
+            colour: palette.score,
         },
         Lines {
             path: segment_path(&sheet.slits),
-            colour: SLIT,
+            colour: palette.slit,
         },
     ];
     if let Layout::Board { .. } = layout {
         lines.push(Lines {
             path: segment_path(&sheet.cut_edges),
-            colour: SLIT,
+            colour: palette.slit,
         });
     }
     lines
@@ -450,9 +457,9 @@ fn quad_area(corners: &[Point; 4]) -> f32 {
     (diagonals.0.x * diagonals.1.y - diagonals.0.y * diagonals.1.x).abs() / 2.0
 }
 
-/// Draws the walls in order. Walls facing away from the viewer are hidden by the top face, which
-/// is drawn afterwards.
-fn draw_walls(pixmap: &mut Pixmap, walls: Vec<Wall>) {
+/// Draws the walls in order, in shades of `edge`. Walls facing away from the viewer are hidden by
+/// the top face, which is drawn afterwards.
+fn draw_walls(pixmap: &mut Pixmap, walls: Vec<Wall>, edge: Colour) {
     let seam = Stroke {
         width: SEAM_PX,
         ..Stroke::default()
@@ -461,8 +468,7 @@ fn draw_walls(pixmap: &mut Pixmap, walls: Vec<Wall>) {
         let Some(path) = polyline_path(&[wall.corners.to_vec()], Closure::Closed) else {
             continue;
         };
-        let [r, g, b] = CHARRED_EDGE.map(|c| (c as f32 * wall.brightness).round() as u8);
-        let paint = paint_rgb([r, g, b]);
+        let paint = opaque(edge.darkened(wall.brightness));
         pixmap.fill_path(
             &path,
             &paint,
@@ -474,12 +480,13 @@ fn draw_walls(pixmap: &mut Pixmap, walls: Vec<Wall>) {
     }
 }
 
-/// Draws the charred rims, engraves and lines on the top face, clipped to the material.
+/// Draws the rims of the cut edges, engraves and lines on the top face, clipped to the material.
 fn draw_on_top(
     pixmap: &mut Pixmap,
     camera: &Camera,
     sheet: &Sheet,
     material: &Path,
+    palette: Palette,
     lines: Vec<Lines>,
 ) -> Result<(), Error> {
     let mut mask = Mask::new(pixmap.width(), pixmap.height()).ok_or(Error::Size {
@@ -498,7 +505,7 @@ fn draw_on_top(
         .ok_or(Error::Projection)?;
     pixmap.stroke_path(
         &edges,
-        &paint(RIM),
+        &paint(palette.edge.darkened(RIM_SHADE), RIM_ALPHA),
         &rim,
         Transform::identity(),
         Some(&mask),
@@ -506,7 +513,7 @@ fn draw_on_top(
     for engrave in &sheet.engraves {
         pixmap.fill_path(
             &engrave.path,
-            &paint_rgb(ENGRAVE),
+            &opaque(palette.engrave),
             engrave.rule,
             camera.top,
             Some(&mask),
@@ -523,7 +530,7 @@ fn draw_on_top(
         let path = path.transform(camera.top).ok_or(Error::Projection)?;
         pixmap.stroke_path(
             &path,
-            &paint_rgb(colour),
+            &opaque(colour),
             &line,
             Transform::identity(),
             Some(&mask),
@@ -532,13 +539,18 @@ fn draw_on_top(
     Ok(())
 }
 
-fn paint_rgb([r, g, b]: [u8; 3]) -> Paint<'static> {
-    paint([r, g, b, 0xff])
+fn opaque(colour: Colour) -> Paint<'static> {
+    paint(colour, u8::MAX)
 }
 
-fn paint([r, g, b, a]: [u8; 4]) -> Paint<'static> {
+fn paint(colour: Colour, alpha: u8) -> Paint<'static> {
     let mut paint = Paint::default();
-    paint.set_color(Color::from_rgba8(r, g, b, a));
+    paint.set_color(Color::from_rgba8(
+        colour.red,
+        colour.green,
+        colour.blue,
+        alpha,
+    ));
     paint.anti_alias = true;
     paint
 }
@@ -548,10 +560,15 @@ mod tests {
     use super::*;
 
     fn render_svg(svg: &str, size_px: u32) -> Pixmap {
+        render_svg_in(svg, Palette::WOOD, size_px)
+    }
+
+    fn render_svg_in(svg: &str, palette: Palette, size_px: u32) -> Pixmap {
         let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
         draw(
             &Sheet::from_tree(&tree, &crate::config::Config::default()).unwrap(),
             3.0,
+            palette,
             size_px,
         )
         .unwrap()
@@ -607,7 +624,27 @@ mod tests {
             .pixel(pixmap.width() / 2, pixmap.height() / 2)
             .unwrap();
         assert_eq!(centre.alpha(), 255);
-        assert_eq!(centre.red(), ENGRAVE[0]);
+        assert_eq!(centre.red(), Palette::WOOD.engrave.red);
+    }
+
+    #[test]
+    fn the_palette_colours_the_sheet() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="50mm" viewBox="0 0 50 50">
+            <rect x="0" y="0" width="50" height="50" fill="none" stroke="#00a000" stroke-width="0.1"/>
+        </svg>"##;
+        let material = Colour::rgb(0x22, 0x22, 0x26);
+        let palette = Palette {
+            material,
+            ..Palette::WOOD
+        };
+        let pixmap = render_svg_in(svg, palette, 128);
+        let centre = pixmap
+            .pixel(pixmap.width() / 2, pixmap.height() / 2)
+            .unwrap();
+        assert_eq!(
+            [centre.red(), centre.green(), centre.blue(), centre.alpha()],
+            [material.red, material.green, material.blue, u8::MAX]
+        );
     }
 
     #[test]
@@ -649,6 +686,7 @@ mod tests {
             draw(
                 &Sheet::from_tree(&tree, &crate::config::Config::default()).unwrap(),
                 3.0,
+                Palette::WOOD,
                 128
             ),
             Err(Error::Empty)
