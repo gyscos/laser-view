@@ -39,11 +39,14 @@ shapes leave a hole where they overlap. Other open cuts divide the material into
 changing it, like the lines of a jigsaw puzzle; those that enclose nothing (living hinges) are
 slits.
 
-Pieces drawn as lines and holes in them can look alike, so size decides: a region inside such
-pieces, or on the line between them, that is less than half the size of each piece around it is a
-hole (a bore, a finger notch); a closed part among pieces of its size is a part. Some drawings
-stay ambiguous: a hole made of open arcs that only meet other lines, inside an outline that closes
-on its own, is drawn as a piece.
+Pieces drawn as lines and the holes in them can look alike. A closed cut within such a piece, or
+one a line between two pieces runs through (a finger notch), is a hole; a closed cut among several
+pieces drawn as lines is a part. When a drawing stays ambiguous, it is drawn with the material:
+a hole on the line between two pieces where that line stops at the hole, or a hole made of open
+lines that do not close on their own (a slit meeting it at a corner, a circle split into arcs
+where a slit meets it, half-arcs left by removing overlaps), is drawn as a piece. Closed cuts
+inside a closed cut are holes, so a closed frame drawn around closed squares (an inlay) shows the
+squares as holes.
 
 When a score, slit or engrave lies entirely outside every part (calibration and test files,
 labels on the offcut), or nothing is cut out, the sheet is drawn as a plain board around all the

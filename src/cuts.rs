@@ -11,8 +11,8 @@
 //! tab drawn as lines. An edge on an even number of loops does not change it, as in the even-odd
 //! rule: a rectangle drawn on the edge of an outline is a notch. Other open cuts divide the
 //! material into pieces without changing it, like the lines of a jigsaw puzzle. Within what open
-//! cuts outline, pieces and holes are told apart by size: a region less than half the size of
-//! each piece around it is a hole.
+//! cuts outline, a closed cut is a hole when it lies within one piece or a line between pieces
+//! runs through it, and a part otherwise.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -38,9 +38,6 @@ const GRID_OUTLIER_FRACTION: f32 = 0.01;
 /// Most grid entries, segment pairs, planar steps along the cuts and point-in-face tests joining
 /// may take: it bounds the time joining takes, far above what real sheets need.
 const MAX_WORK: usize = 20_000_000;
-/// Largest area of a region, as a fraction of each piece drawn as lines around it, for it to be a
-/// hole in those pieces rather than a piece of its own.
-const HOLE_FRACTION: f32 = 0.5;
 /// Most vertices, crossings included.
 const MAX_VERTICES: usize = 300_000;
 /// Most grid cells a face is listed in; larger faces are kept apart and tested for every point.
@@ -350,13 +347,7 @@ impl Cuts {
         let mut regions: Vec<Vec<Edge>> = adjacency
             .iter()
             .map(|(component, adjacency)| {
-                open_region(
-                    outlined[component],
-                    adjacency,
-                    &outlining,
-                    &drawn,
-                    &faces.list,
-                )
+                open_region(outlined[component], adjacency, &outlining, &drawn)
             })
             .filter(|region| !region.is_empty())
             .collect();
@@ -384,6 +375,8 @@ impl Cuts {
             closed: Vec::with_capacity(walks.closed.len()),
             closed_edges: HashSet::new(),
             open: HashSet::new(),
+            open_cuts: Vec::new(),
+            open_cut_of: HashMap::new(),
         };
         let mut planar = |walk: &[Vertex]| -> Result<Vec<[Vertex; 2]>, TooComplex> {
             let steps: Vec<[Vertex; 2]> = walk
@@ -401,9 +394,18 @@ impl Cuts {
             }
         }
         for walk in &walks.open {
-            drawn
-                .open
-                .extend(planar(walk)?.into_iter().map(|[a, b]| edge_key(a, b)));
+            let edges: Vec<Edge> = planar(walk)?
+                .into_iter()
+                .map(|[a, b]| edge_key(a, b))
+                .collect();
+            for edge in &edges {
+                drawn
+                    .open_cut_of
+                    .entry(*edge)
+                    .or_insert(drawn.open_cuts.len());
+            }
+            drawn.open.extend(&edges);
+            drawn.open_cuts.push(edges);
         }
         drawn.closed.sort_unstable();
         drawn.closed.dedup();
@@ -418,7 +420,12 @@ struct DrawnEdges {
     closed: Vec<Vec<Edge>>,
     /// The edges of all the closed cuts.
     closed_edges: HashSet<Edge>,
+    /// The edges of all the open cuts.
     open: HashSet<Edge>,
+    /// The edges of each open cut, as walked.
+    open_cuts: Vec<Vec<Edge>>,
+    /// An open cut going along each edge of the open cuts, by its index in `open_cuts`.
+    open_cut_of: HashMap<Edge, usize>,
 }
 
 impl DrawnEdges {
@@ -443,6 +450,8 @@ struct Adjacency {
     across: HashMap<Face, Vec<Across>>,
     /// Every edge of the part with its two faces.
     edges: Vec<EdgeSides>,
+    /// The two faces of each edge of the part.
+    sides: HashMap<Edge, [Face; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -458,59 +467,17 @@ struct EdgeSides {
 }
 
 /// The region of a connected part that open cuts outline: the faces reached from its outer face
-/// `outer_face` across `outlining` edges, such as a neighbour or a tab drawn as lines. Closed
-/// cuts stop it, except from outside where open cuts also go along them, as where a closed notch
-/// meets an outline written as lines. Returned as the edges of its loops, sorted.
+/// `outer_face` across `outlining` edges, such as a neighbour or a tab drawn as lines, and the
+/// holes in it. Returned as the edges of its loops, sorted.
 fn open_region(
     outer_face: Face,
     adjacency: &Adjacency,
     outlining: &HashSet<Edge>,
     drawn: &DrawnEdges,
-    faces: &[FaceLoop],
 ) -> Vec<Edge> {
-    let area = |face: &Face| faces[*face].area.abs();
-    let is_hole_among = |inside: f32, around: &[Face]| {
-        !around.is_empty()
-            && around
-                .iter()
-                .all(|face| inside < HOLE_FRACTION * area(face))
-    };
-    let depth = flood(outer_face, adjacency, outlining, drawn);
-    // A small face reached only through pieces is a hole in them drawn as lines, such as one
-    // with a slit at a corner or half-arcs left by overlap removal: jigsaw pieces are alike.
-    let holes: HashSet<Face> = depth
-        .iter()
-        .filter(|(_, steps)| **steps >= 2)
-        .filter(|(face, steps)| {
-            let shallower: Vec<Face> = neighbours_of(face, adjacency)
-                .filter(|other| depth_below(&depth, other, **steps))
-                .collect();
-            is_hole_among(area(face), &shallower)
-        })
-        .map(|(face, _)| *face)
-        .collect();
-    let mut reached: HashSet<Face> = depth
-        .keys()
-        .copied()
-        .filter(|face| !holes.contains(face))
-        .collect();
-    for enclosed in enclosed_groups(outer_face, adjacency, &reached, &holes, drawn) {
-        let neighbours: HashSet<Face> = enclosed
-            .iter()
-            .flat_map(|face| neighbours_of(face, adjacency))
-            .filter(|face| !enclosed.contains(face))
-            .collect();
-        let bordering: Vec<Face> = neighbours
-            .iter()
-            .copied()
-            .filter(|face| reached.contains(face))
-            .collect();
-        let is_within_one_piece = bordering.len() == 1 && neighbours.len() == 1;
-        let group_area: f32 = enclosed.iter().map(area).sum();
-        // A hole within one piece, or one much smaller than every piece around it (a finger
-        // notch on the line between two pieces), is inside the region; a closed part among
-        // pieces of its size drawn as lines is not.
-        if is_within_one_piece || is_hole_among(group_area, &bordering) {
+    let mut reached = flood(outer_face, adjacency, outlining, drawn);
+    for enclosed in enclosed_groups(outer_face, adjacency, &reached, drawn) {
+        if is_hole(&enclosed, adjacency, &reached, drawn) {
             reached.extend(enclosed);
         }
     }
@@ -525,45 +492,61 @@ fn open_region(
     region
 }
 
-/// The faces reached from `outer_face` across `outlining` edges, with the number of edges
-/// crossed to reach each. Closed cuts stop it, except from outside where open cuts also go along
-/// them.
+/// The faces reached from `outer_face`, itself included, across `outlining` edges. Closed cuts
+/// stop it, except from outside where open cuts also go along them, as where a closed notch
+/// meets an outline written as lines.
 fn flood(
     outer_face: Face,
     adjacency: &Adjacency,
     outlining: &HashSet<Edge>,
     drawn: &DrawnEdges,
-) -> HashMap<Face, usize> {
-    let mut depth: HashMap<Face, usize> = HashMap::from([(outer_face, 0)]);
+) -> HashSet<Face> {
+    let mut reached: HashSet<Face> = HashSet::from([outer_face]);
     let mut queue = VecDeque::from([outer_face]);
     while let Some(face) = queue.pop_front() {
-        let next = depth[&face] + 1;
         for across in adjacency.across.get(&face).into_iter().flatten() {
             let is_crossable = outlining.contains(&across.edge)
                 && (face == outer_face || !drawn.closed_edges.contains(&across.edge));
-            if is_crossable && !depth.contains_key(&across.face) {
-                depth.insert(across.face, next);
+            if is_crossable && reached.insert(across.face) {
                 queue.push_back(across.face);
             }
         }
     }
-    depth
+    reached
 }
 
-/// Whether `face` was reached in fewer steps than `limit`, and is not the outer face.
-fn depth_below(depth: &HashMap<Face, usize>, face: &Face, limit: usize) -> bool {
-    depth
-        .get(face)
-        .is_some_and(|depth| *depth > 0 && *depth < limit)
-}
-
-fn neighbours_of<'a>(face: &Face, adjacency: &'a Adjacency) -> impl Iterator<Item = Face> + 'a {
-    adjacency
-        .across
-        .get(face)
-        .into_iter()
-        .flatten()
+/// Whether a group of faces the region encloses is a hole in it: when it lies within a single
+/// piece of the region, or when an open cut runs through it and on between two pieces, as a
+/// line between pieces through a finger notch. Otherwise, as a closed part among pieces drawn
+/// as lines, it keeps its material.
+fn is_hole(
+    enclosed: &FaceGroup,
+    adjacency: &Adjacency,
+    reached: &HashSet<Face>,
+    drawn: &DrawnEdges,
+) -> bool {
+    let crossings = || {
+        enclosed
+            .iter()
+            .flat_map(|face| adjacency.across.get(face).into_iter().flatten())
+    };
+    let neighbours: HashSet<Face> = crossings()
         .map(|across| across.face)
+        .filter(|face| !enclosed.contains(face))
+        .collect();
+    if neighbours.len() == 1 && neighbours.iter().all(|face| reached.contains(face)) {
+        return true;
+    }
+    let between_pieces = |edge: &Edge| {
+        adjacency
+            .sides
+            .get(edge)
+            .is_some_and(|[a, b]| a != b && reached.contains(a) && reached.contains(b))
+    };
+    crossings()
+        .filter(|across| enclosed.contains(&across.face))
+        .filter_map(|across| drawn.open_cut_of.get(&across.edge))
+        .any(|&cut| drawn.open_cuts[cut].iter().any(between_pieces))
 }
 
 /// Faces of a connected part that belong together.
@@ -575,7 +558,6 @@ fn enclosed_groups(
     outer_face: Face,
     adjacency: &Adjacency,
     reached: &HashSet<Face>,
-    holes: &HashSet<Face>,
     drawn: &DrawnEdges,
 ) -> Vec<FaceGroup> {
     let mut grouped: HashSet<Face> = HashSet::new();
@@ -583,7 +565,7 @@ fn enclosed_groups(
     let mut faces: Vec<Face> = adjacency.across.keys().copied().collect();
     faces.sort_unstable();
     for start in faces {
-        if reached.contains(&start) || holes.contains(&start) || !grouped.insert(start) {
+        if reached.contains(&start) || !grouped.insert(start) {
             continue;
         }
         let mut group = vec![start];
@@ -595,7 +577,6 @@ fn enclosed_groups(
                 if across.face == outer_face {
                     touches_outside = true;
                 } else if !reached.contains(&across.face)
-                    && !holes.contains(&across.face)
                     && !drawn.closed_edges.contains(&across.edge)
                     && grouped.insert(across.face)
                 {
@@ -1237,8 +1218,10 @@ impl Faces {
                     .or_insert_with(|| Adjacency {
                         across: HashMap::new(),
                         edges: Vec::new(),
+                        sides: HashMap::new(),
                     });
                 adjacency.edges.push(EdgeSides { edge, sides });
+                adjacency.sides.insert(edge, sides);
                 for [from, to] in [sides, [sides[1], sides[0]]] {
                     adjacency
                         .across
