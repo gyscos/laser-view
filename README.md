@@ -23,11 +23,19 @@ nothing here is specific to it):
 | `#b0b0b0` light grey | stroke | ignored: board frame, notes |
 | `#ffffff` white | fill | ignored: page background |
 
-Strokes in any other colour are drawn as cuts, and fills in any other colour as engraves. The parts
-are the even-odd interior of the closed cuts; cuts that do not close (living hinges) are drawn as
-slits. A file without closed cuts is drawn as a plain board around its marks.
+Strokes in any other colour are drawn as cuts, and fills in any other colour as engraves.
 
-Text elements are left out, as laser software such as the Glowforge's only cuts paths: convert
+The parts are the even-odd interior of the closed cuts:
+
+- cuts whose ends meet within 0.1 mm are joined, so outlines written as separate segments (as
+  many DXF conversions do) still close;
+- an outline cut twice counts once;
+- cuts that do not close (living hinges) are drawn as slits.
+
+A file whose closed cuts span less than half of the drawing (calibration and test files) is drawn
+as a plain board around its marks, with the closed cuts as holes.
+
+Text and images are left out, as laser software such as the Glowforge's only cuts paths: convert
 text to paths to cut, score or engrave it.
 
 ## Configuration
@@ -47,6 +55,14 @@ score = ["#0000ff", "#808080"]
 other = "ignore"
 ```
 
+A colour listed under one operation leaves the default lists of the others, so this moves blue
+from score to cut:
+
+```toml
+[stroke]
+cut = ["#ff0000", "#00a000", "#0000ff"]
+```
+
 The first of these files that exists is used:
 
 1. the file given with `--config`;
@@ -63,9 +79,13 @@ you did not mean.
 In order:
 
 1. a `data-laser-thickness` attribute on the root `<svg>`, in millimetres:
-   `<svg ... data-laser-thickness="5.1">`;
-2. a size at the end of the file name: `drawer 5.4mm.laser.svg`, `shelf_0.125in.laser.svg`;
+   `<svg ... data-laser-thickness="5.1">`. A value that is not a positive number is an error;
+2. a size of at most 25 mm right before the extension: `drawer 5.4mm.laser.svg`,
+   `shelf_0.125in.laser.svg`;
 3. 3 mm.
+
+GNOME Files shows thumbnailers the file under another name, so its thumbnails only see
+the attribute.
 
 Walls are drawn at least 3 pixels high, so thin sheets still read as 3D in small thumbnails.
 

@@ -4,12 +4,11 @@
 //! the SVG, offset vertically by the projected thickness: parts are drawn as their cut walls, back
 //! to front, then their top face with the engraves and scores on it.
 
+use std::borrow::Cow;
+
 use tiny_skia::{Color, FillRule, Mask, Paint, Path, Pixmap, Point, Rect, Stroke, Transform};
 
-use crate::sheet::{Polyline, Sheet, polygon_path, polyline_path, subpath_path};
-
-/// SVG user units per millimetre, as usvg resolves `mm` lengths (96 dpi).
-pub const PX_PER_MM: f32 = 96.0 / 25.4;
+use crate::sheet::{PX_PER_MM, Polyline, Sheet, polygon_path, polyline_path, subpath_path};
 
 /// Rotation of the sheet about the vertical axis, in degrees.
 const YAW_DEG: f32 = -12.0;
@@ -19,16 +18,25 @@ const ELEVATION_DEG: f32 = 55.0;
 const MARGIN_FRACTION: f32 = 0.04;
 /// Smallest drawn wall height, in thumbnail pixels, so that thin sheets still read as 3D.
 const MIN_WALL_PX: f32 = 3.0;
+/// Fixed-point steps that solve for the scale giving walls their smallest height: the rise is
+/// small next to the sheet, so it converges in a few.
+const MIN_WALL_STEPS: usize = 4;
 /// Drop shadow offset, as a fraction of the wall height.
 const SHADOW_OFFSET_FRACTION: f32 = 0.6;
-/// Margin around sheets that have no closed cut, in millimetres.
-const UNCUT_MARGIN_MM: f32 = 5.0;
+/// Margin of the plain board drawn under marks that no part holds, in millimetres.
+const BOARD_MARGIN_MM: f32 = 5.0;
+/// Smallest fraction of the area around all marks that the closed cuts must span to be the parts;
+/// below it, they are holes in a plain board (calibration and test files).
+const MIN_PARTS_FRACTION: f32 = 0.5;
 /// Width of a score or slit on the material, in millimetres.
 const BEAM_WIDTH_MM: f32 = 0.2;
 /// Narrowest drawn line, in thumbnail pixels.
 const MIN_LINE_PX: f32 = 1.0;
 /// Width of the charred rim drawn along the top edge of cuts, in thumbnail pixels.
 const RIM_PX: f32 = 0.75;
+/// Width of the outline drawn around each wall in its own colour, which hides the anti-aliasing
+/// seams between neighbouring walls, in thumbnail pixels.
+const SEAM_PX: f32 = 0.5;
 
 const WOOD: [u8; 3] = [0xdc, 0xb6, 0x8a];
 const CHARRED_EDGE: [u8; 3] = [0x6a, 0x45, 0x2a];
@@ -46,15 +54,21 @@ const AMBIENT: f32 = 0.55;
 pub enum Error {
     /// The SVG has nothing to cut, score or engrave.
     Empty,
-    /// The thumbnail size is zero or too large.
-    Size { size_px: u32 },
+    /// The sheet is too large to project into a thumbnail.
+    Projection,
+    /// The image cannot be allocated: zero or too large.
+    Size { width_px: u32, height_px: u32 },
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => write!(f, "nothing to cut, score or engrave"),
-            Self::Size { size_px } => write!(f, "invalid thumbnail size: {size_px} px"),
+            Self::Projection => write!(f, "the sheet is too large to draw"),
+            Self::Size {
+                width_px,
+                height_px,
+            } => write!(f, "cannot make a {width_px}x{height_px} px image"),
         }
     }
 }
@@ -92,9 +106,8 @@ impl Camera {
         let mut rise = thickness_mm * rise_per_mm;
         let mut scale = scale_for(rise);
         if rise * scale < MIN_WALL_PX {
-            // Solve rise * scale_for(rise) = MIN_WALL_PX by fixed point; it converges in a few steps
-            // because the rise is small next to the sheet.
-            for _ in 0..4 {
+            // Solves rise * scale_for(rise) = MIN_WALL_PX.
+            for _ in 0..MIN_WALL_STEPS {
                 rise = MIN_WALL_PX / scale;
                 scale = scale_for(rise);
             }
@@ -104,8 +117,8 @@ impl Camera {
         let content_width = (projected.width() + shadow) * scale;
         let content_height = (projected.height() + rise + shadow) * scale;
         let margin_px = size_px as f32 * MARGIN_FRACTION;
-        let width_px = (content_width + 2.0 * margin_px).ceil() as u32;
-        let height_px = (content_height + 2.0 * margin_px).ceil() as u32;
+        let width_px = ((content_width + 2.0 * margin_px).ceil() as u32).min(size_px);
+        let height_px = ((content_height + 2.0 * margin_px).ceil() as u32).min(size_px);
         let bottom = tilt
             .post_translate(-projected.left(), -projected.top() + rise)
             .post_scale(scale, scale)
@@ -128,13 +141,15 @@ impl Camera {
     }
 }
 
-/// Renders the sheet cut from material `thickness_mm` thick, with its larger side `size_px` long.
-pub fn render(sheet: &Sheet, thickness_mm: f32, size_px: u32) -> Result<Pixmap, Error> {
+/// Draws the sheet cut from material `thickness_mm` thick, with its larger side `size_px` long.
+pub fn draw(sheet: &Sheet, thickness_mm: f32, size_px: u32) -> Result<Pixmap, Error> {
     let outline = outline(sheet).ok_or(Error::Empty)?;
     let material = polygon_path(&outline).ok_or(Error::Empty)?;
-    let camera = Camera::fit(&material, thickness_mm, size_px).ok_or(Error::Empty)?;
-    let mut pixmap =
-        Pixmap::new(camera.width_px, camera.height_px).ok_or(Error::Size { size_px })?;
+    let camera = Camera::fit(&material, thickness_mm, size_px).ok_or(Error::Projection)?;
+    let mut pixmap = Pixmap::new(camera.width_px, camera.height_px).ok_or(Error::Size {
+        width_px: camera.width_px,
+        height_px: camera.height_px,
+    })?;
 
     pixmap.fill_path(
         &material,
@@ -151,17 +166,21 @@ pub fn render(sheet: &Sheet, thickness_mm: f32, size_px: u32) -> Result<Pixmap, 
         camera.top,
         None,
     );
-    draw_on_top(&mut pixmap, &camera, sheet, &material, &outline);
+    draw_on_top(&mut pixmap, &camera, sheet, &material);
     Ok(pixmap)
 }
 
-/// Closed contours of the parts, or a plain board around the marks when nothing is cut out.
-fn outline(sheet: &Sheet) -> Option<Vec<Polyline>> {
-    if !sheet.contours.is_empty() {
-        return Some(sheet.contours.clone());
-    }
+/// Closed contours of the parts. When they span only a small part of the drawing (or there are
+/// none), they are holes in a plain board around all the marks.
+fn outline(sheet: &Sheet) -> Option<Cow<'_, [Polyline]>> {
     let bounds = sheet.bounds()?;
-    let margin = UNCUT_MARGIN_MM * PX_PER_MM;
+    let parts_fraction = sheet
+        .contour_bounds()
+        .map_or(0.0, |parts| area(&parts) / area(&bounds));
+    if parts_fraction >= MIN_PARTS_FRACTION {
+        return Some(Cow::Borrowed(&sheet.contours));
+    }
+    let margin = BOARD_MARGIN_MM * PX_PER_MM;
     let board = Rect::from_ltrb(
         bounds.left() - margin,
         bounds.top() - margin,
@@ -174,11 +193,18 @@ fn outline(sheet: &Sheet) -> Option<Vec<Polyline>> {
         Point::from_xy(board.right(), board.bottom()),
         Point::from_xy(board.left(), board.bottom()),
     ];
-    Some(vec![corners.to_vec()])
+    let mut outline = sheet.contours.clone();
+    outline.push(corners.to_vec());
+    Some(Cow::Owned(outline))
+}
+
+fn area(rect: &Rect) -> f32 {
+    rect.width() * rect.height()
 }
 
 struct Wall {
-    path: Path,
+    /// Corners in thumbnail pixels: the two on the bottom plane, then the two above them.
+    corners: [Point; 4],
     /// Screen depth: larger is nearer to the viewer.
     depth: f32,
     brightness: f32,
@@ -199,22 +225,24 @@ fn draw_walls(pixmap: &mut Pixmap, camera: &Camera, outline: &[Polyline]) {
         })
         .collect();
     walls.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+    let seam = Stroke {
+        width: SEAM_PX,
+        ..Stroke::default()
+    };
     for wall in walls {
+        let Some(path) = polygon_path(&[wall.corners.to_vec()]) else {
+            continue;
+        };
         let [r, g, b] = CHARRED_EDGE.map(|c| (c as f32 * wall.brightness).round() as u8);
         let paint = paint_rgb([r, g, b]);
         pixmap.fill_path(
-            &wall.path,
+            &path,
             &paint,
             FillRule::Winding,
             Transform::identity(),
             None,
         );
-        // A hairline in the same colour hides the anti-aliasing seams between neighbouring walls.
-        let seam = Stroke {
-            width: 0.5,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&wall.path, &paint, &seam, Transform::identity(), None);
+        pixmap.stroke_path(&path, &paint, &seam, Transform::identity(), None);
     }
 }
 
@@ -233,28 +261,16 @@ fn wall(camera: &Camera, yaw: &Transform, a: Point, b: Point) -> Option<Wall> {
     let mut corners = [a, b, b, a];
     camera.bottom.map_points(&mut corners[..2]);
     camera.top.map_points(&mut corners[2..]);
-    let mut builder = tiny_skia::PathBuilder::new();
-    builder.move_to(corners[0].x, corners[0].y);
-    for corner in &corners[1..] {
-        builder.line_to(corner.x, corner.y);
-    }
-    builder.close();
     let depth = corners[0].y.max(corners[1].y);
     Some(Wall {
-        path: builder.finish()?,
+        corners,
         depth,
         brightness,
     })
 }
 
 /// Draws the charred rims, engraves, scores and slits on the top face, clipped to the material.
-fn draw_on_top(
-    pixmap: &mut Pixmap,
-    camera: &Camera,
-    sheet: &Sheet,
-    material: &Path,
-    outline: &[Polyline],
-) {
+fn draw_on_top(pixmap: &mut Pixmap, camera: &Camera, sheet: &Sheet, material: &Path) {
     let Some(mut mask) = Mask::new(pixmap.width(), pixmap.height()) else {
         return;
     };
@@ -264,7 +280,7 @@ fn draw_on_top(
         width: RIM_PX,
         ..Stroke::default()
     };
-    if let Some(edges) = polygon_path(outline).and_then(|path| path.transform(camera.top)) {
+    if let Some(edges) = material.clone().transform(camera.top) {
         pixmap.stroke_path(
             &edges,
             &paint(RIM),
@@ -321,8 +337,8 @@ mod tests {
 
     fn render_svg(svg: &str, size_px: u32) -> Pixmap {
         let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
-        render(
-            &Sheet::from_tree(&tree, &crate::config::Config::default()),
+        draw(
+            &Sheet::from_tree(&tree, &crate::config::Config::default()).unwrap(),
             3.0,
             size_px,
         )
@@ -339,8 +355,9 @@ mod tests {
             <rect x="0" y="0" width="200" height="50" fill="none" stroke="#00a000" stroke-width="0.1"/>
         </svg>"##;
         let pixmap = render_svg(svg, 256);
-        assert!(
-            pixmap.width().max(pixmap.height()).abs_diff(256) <= 1,
+        assert_eq!(
+            pixmap.width().max(pixmap.height()),
+            256,
             "{}x{}",
             pixmap.width(),
             pixmap.height()
@@ -382,14 +399,30 @@ mod tests {
     }
 
     #[test]
+    fn small_closed_cuts_among_loose_marks_are_holes_in_a_board() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+            <path d="M10 10 H90 M10 90 H90" fill="none" stroke="#0000ff" stroke-width="0.1"/>
+            <rect x="45" y="45" width="10" height="10" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+        </svg>"##;
+        let pixmap = render_svg(svg, 256);
+        let (cx, cy) = (pixmap.width() / 2, pixmap.height() / 2);
+        assert_eq!(alpha_at(&pixmap, cx, cy), 0, "the small cut is a hole");
+        assert_eq!(
+            alpha_at(&pixmap, cx, pixmap.height() / 4),
+            255,
+            "the board is solid"
+        );
+    }
+
+    #[test]
     fn empty_sheets_are_an_error() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="50mm" viewBox="0 0 50 50">
             <rect x="0" y="0" width="50" height="50" fill="none" stroke="#b0b0b0" stroke-width="0.1"/>
         </svg>"##;
         let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
         assert!(matches!(
-            render(
-                &Sheet::from_tree(&tree, &crate::config::Config::default()),
+            draw(
+                &Sheet::from_tree(&tree, &crate::config::Config::default()).unwrap(),
                 3.0,
                 128
             ),

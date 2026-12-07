@@ -6,8 +6,27 @@ use std::path::Path;
 pub const ATTRIBUTE: &str = "data-laser-thickness";
 /// Thickness of sheets that state none, in millimetres (1/8 in plywood).
 pub const DEFAULT_MM: f32 = 3.0;
+/// Largest thickness read from a file name, in millimetres: a larger size at the end of a name is
+/// the size of a part rather than of the sheet.
+const MAX_NAME_MM: f32 = 25.0;
 
 const MM_PER_INCH: f32 = 25.4;
+/// Units of a size in a file name, with their length in millimetres.
+const NAME_UNITS: [Unit; 2] = [
+    Unit {
+        suffix: "mm",
+        mm: 1.0,
+    },
+    Unit {
+        suffix: "in",
+        mm: MM_PER_INCH,
+    },
+];
+
+struct Unit {
+    suffix: &'static str,
+    mm: f32,
+}
 
 /// Where the thickness of a sheet came from.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,21 +36,48 @@ pub enum Thickness {
     Default,
 }
 
-impl Thickness {
-    /// Reads the thickness from the root attribute of the SVG `document`, then from a size such
-    /// as `5.4mm` or `0.125in` in the name of the file at `path`.
-    pub fn of_file(path: &Path, document: &[u8]) -> Self {
-        if let Some(mm) = from_attribute(document) {
-            return Self::Attribute { mm };
+#[derive(Debug)]
+pub enum Error {
+    /// The thickness attribute is not a positive number of millimetres.
+    Attribute { value: String },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Attribute { value } => write!(
+                f,
+                "invalid {ATTRIBUTE} {value:?}: expected a positive number of millimetres"
+            ),
         }
-        let stem = path
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Thickness {
+    /// Reads the thickness from the attribute of the `svg` root element, then from a size such as
+    /// `5.4mm` or `0.125in` at the end of the name of the file at `path`.
+    pub fn of_file(path: &Path, svg: roxmltree::Node) -> Result<Self, Error> {
+        if let Some(value) = svg.attribute(ATTRIBUTE) {
+            let mm = value
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|mm| mm.is_finite() && *mm > 0.0)
+                .ok_or_else(|| Error::Attribute {
+                    value: value.to_string(),
+                })?;
+            return Ok(Self::Attribute { mm });
+        }
+        let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if let Some(mm) = from_name(stem) {
-            return Self::FileName { mm };
+        if let Some(mm) = from_name(file_name) {
+            return Ok(Self::FileName { mm });
         }
-        Self::Default
+        Ok(Self::Default)
     }
 
     pub fn mm(self) -> f32 {
@@ -42,54 +88,41 @@ impl Thickness {
     }
 }
 
-fn from_attribute(document: &[u8]) -> Option<f32> {
-    let text = std::str::from_utf8(document).ok()?;
-    let document = roxmltree::Document::parse(text).ok()?;
-    let value = document.root_element().attribute(ATTRIBUTE)?;
-    value.trim().parse().ok().filter(|mm: &f32| *mm > 0.0)
-}
-
-/// The last size in a file name, such as `5.4mm` or `0.125 in`, in millimetres.
-fn from_name(name: &str) -> Option<f32> {
-    let lower = name.to_ascii_lowercase();
-    let mut last: Option<Size> = None;
-    for (unit, mm_per_unit) in [("mm", 1.0), ("in", MM_PER_INCH)] {
-        for (start, _) in lower.match_indices(unit) {
-            let next = lower[start + unit.len()..].chars().next();
-            if next.is_some_and(|c| c.is_ascii_alphabetic()) {
-                continue;
-            }
-            let Some(value) = trailing_number(lower[..start].trim_end_matches(' ')) else {
-                continue;
-            };
-            if value > 0.0 && last.as_ref().is_none_or(|size| size.start < start) {
-                last = Some(Size {
-                    start,
-                    mm: value * mm_per_unit,
-                });
-            }
+/// The size, such as `5.4mm` or `0.125 in`, that ends a file name before its `.laser.svg` or
+/// `.svg` extension, in millimetres.
+fn from_name(file_name: &str) -> Option<f32> {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".svg").unwrap_or(&lower);
+    let stem = stem.strip_suffix(".laser").unwrap_or(stem);
+    for unit in &NAME_UNITS {
+        let Some(number) = stem.strip_suffix(unit.suffix) else {
+            continue;
+        };
+        let number = number.trim_end_matches(' ');
+        let digits_start = number
+            .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .map_or(0, |i| i + 1);
+        let follows_letter = number[..digits_start]
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphabetic());
+        if follows_letter {
+            return None;
         }
+        let mm = number[digits_start..].parse::<f32>().ok()? * unit.mm;
+        return (mm > 0.0 && mm <= MAX_NAME_MM).then_some(mm);
     }
-    last.map(|size| size.mm)
-}
-
-/// A size found in a file name.
-struct Size {
-    /// Byte offset of its unit.
-    start: usize,
-    mm: f32,
-}
-
-fn trailing_number(text: &str) -> Option<f32> {
-    let digits_start = text
-        .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .map_or(0, |i| i + 1);
-    text[digits_start..].parse().ok()
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn of_file(file_name: &str, svg: &str) -> Result<Thickness, Error> {
+        let document = roxmltree::Document::parse(svg).unwrap();
+        Thickness::of_file(Path::new(file_name), document.root_element())
+    }
 
     #[test]
     fn sizes_in_file_names() {
@@ -105,16 +138,35 @@ mod tests {
     }
 
     #[test]
+    fn part_sizes_in_file_names_are_not_thicknesses() {
+        assert_eq!(from_name("coaster 4 in walnut.laser.svg"), None);
+        assert_eq!(from_name("shelf 1-8in.laser.svg"), None);
+        assert_eq!(from_name("panel 300x200mm.laser.svg"), None);
+        assert_eq!(from_name("panel 300x5mm.laser.svg"), None);
+        assert_eq!(from_name("cabin.laser.svg"), None);
+    }
+
+    #[test]
     fn attribute_wins_over_file_name() {
-        let document = br#"<svg xmlns="http://www.w3.org/2000/svg" data-laser-thickness="5.1"/>"#;
-        let thickness = Thickness::of_file(Path::new("box 3mm.laser.svg"), document);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" data-laser-thickness="5.1"/>"#;
+        let thickness = of_file("box 3mm.laser.svg", svg).unwrap();
         assert_eq!(thickness, Thickness::Attribute { mm: 5.1 });
     }
 
     #[test]
+    fn invalid_attributes_are_errors() {
+        for value in ["5.1mm", "0", "-3", "inf", "1e40", "NaN", ""] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" data-laser-thickness="{value}"/>"#
+            );
+            assert!(of_file("box.laser.svg", &svg).is_err(), "{value}");
+        }
+    }
+
+    #[test]
     fn default_without_hints() {
-        let document = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
-        let thickness = Thickness::of_file(Path::new("box.laser.svg"), document);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+        let thickness = of_file("box.laser.svg", svg).unwrap();
         assert_eq!(thickness, Thickness::Default);
         assert_eq!(thickness.mm(), DEFAULT_MM);
     }

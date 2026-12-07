@@ -1,7 +1,8 @@
 # laser-view configuration: which colours mean which laser operation.
 #
 # Colours are written "#rrggbb" or "#rgb". The fill and the stroke of a shape are handled
-# separately. Keys left out keep the values shown here, so a file can hold only the changes.
+# separately. Keys left out keep the values shown here, so a file can hold only the changes; a
+# colour listed under one operation leaves the default lists of the others.
 
 [stroke]
 # Strokes in these colours cut through the sheet: holes, inner cutouts and part outlines.

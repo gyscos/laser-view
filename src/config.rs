@@ -57,10 +57,37 @@ struct FillRules {
     other: FillOperation,
 }
 
+/// A configuration file: the keys it sets.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overrides {
+    #[serde(default)]
+    stroke: StrokeOverrides,
+    #[serde(default)]
+    fill: FillOverrides,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrokeOverrides {
+    cut: Option<Vec<Colour>>,
+    score: Option<Vec<Colour>>,
+    ignore: Option<Vec<Colour>>,
+    other: Option<StrokeOperation>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FillOverrides {
+    engrave: Option<Vec<Colour>>,
+    ignore: Option<Vec<Colour>>,
+    other: Option<FillOperation>,
+}
+
 /// An SVG colour written `#rrggbb` or `#rgb`.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(try_from = "String")]
-struct Colour(Color);
+pub struct Colour(Color);
 
 impl TryFrom<String> for Colour {
     type Error = String;
@@ -69,7 +96,7 @@ impl TryFrom<String> for Colour {
         let invalid = || format!("invalid colour {text:?}: expected \"#rrggbb\" or \"#rgb\"");
         let hex = text
             .strip_prefix('#')
-            .filter(|hex| hex.is_ascii())
+            .filter(|hex| hex.chars().all(|digit| digit.is_ascii_hexdigit()))
             .ok_or_else(invalid)?;
         let digits: String = match hex.len() {
             6 => hex.to_string(),
@@ -102,7 +129,7 @@ pub enum Error {
     /// A colour is listed under two operations of the same section.
     Ambiguous {
         section: &'static str,
-        colour: String,
+        colour: Colour,
     },
 }
 
@@ -135,8 +162,7 @@ impl std::error::Error for Error {
 
 impl Default for Config {
     fn default() -> Self {
-        Self::from_toml(DEFAULT_TOML, "the default configuration")
-            .expect("the default configuration is valid")
+        toml::from_str(DEFAULT_TOML).expect("the default configuration is valid")
     }
 }
 
@@ -162,17 +188,30 @@ impl Config {
     }
 
     /// Parses `text`, read from `origin`, over the default configuration: keys it leaves out keep
-    /// their default value.
+    /// their default value, except that a colour it lists under one operation leaves the default
+    /// lists of the others.
     pub fn from_toml(text: &str, origin: &str) -> Result<Self, Error> {
-        let parse_error = |source| Error::Parse {
+        let overrides: Overrides = toml::from_str(text).map_err(|source| Error::Parse {
             origin: origin.to_string(),
             source,
-        };
-        let mut table: toml::Table =
-            toml::from_str(DEFAULT_TOML).expect("the default configuration is valid TOML");
-        let overrides: toml::Table = toml::from_str(text).map_err(parse_error)?;
-        merge(&mut table, overrides);
-        let config: Self = toml::Value::Table(table).try_into().map_err(parse_error)?;
+        })?;
+        let mut config = Self::default();
+        let stroke = &mut config.stroke;
+        replace_lists(
+            [&mut stroke.cut, &mut stroke.score, &mut stroke.ignore],
+            [
+                overrides.stroke.cut,
+                overrides.stroke.score,
+                overrides.stroke.ignore,
+            ],
+        );
+        stroke.other = overrides.stroke.other.unwrap_or(stroke.other);
+        let fill = &mut config.fill;
+        replace_lists(
+            [&mut fill.engrave, &mut fill.ignore],
+            [overrides.fill.engrave, overrides.fill.ignore],
+        );
+        fill.other = overrides.fill.other.unwrap_or(fill.other);
         config.check()?;
         Ok(config)
     }
@@ -207,42 +246,50 @@ impl Config {
     }
 
     fn check(&self) -> Result<(), Error> {
-        let stroke = [&self.stroke.cut, &self.stroke.score, &self.stroke.ignore];
-        let fill = [&self.fill.engrave, &self.fill.ignore];
+        let stroke = [
+            self.stroke.cut.as_slice(),
+            &self.stroke.score,
+            &self.stroke.ignore,
+        ];
+        let fill = [self.fill.engrave.as_slice(), &self.fill.ignore];
         check_disjoint("stroke", &stroke)?;
         check_disjoint("fill", &fill)
     }
 }
 
-fn check_disjoint(section: &'static str, lists: &[&Vec<Colour>]) -> Result<(), Error> {
+fn check_disjoint(section: &'static str, lists: &[&[Colour]]) -> Result<(), Error> {
     for (i, list) in lists.iter().enumerate() {
-        let later = lists[i + 1..].iter().flat_map(|other| other.iter());
-        if let Some(colour) = later.into_iter().find(|colour| list.contains(colour)) {
+        let mut later = lists[i + 1..].iter().flat_map(|other| other.iter());
+        if let Some(colour) = later.find(|colour| list.contains(colour)) {
             return Err(Error::Ambiguous {
                 section,
-                colour: colour.to_string(),
+                colour: *colour,
             });
         }
     }
     Ok(())
 }
 
-/// Copies `overrides` into `base`, recursing into tables present in both.
-fn merge(base: &mut toml::Table, overrides: toml::Table) {
-    for (key, value) in overrides {
-        match (base.get_mut(&key), value) {
-            (Some(toml::Value::Table(base)), toml::Value::Table(value)) => merge(base, value),
-            (_, value) => {
-                base.insert(key, value);
-            }
+/// Replaces each list that has a replacement. The colours of the replacements leave the lists
+/// that have none, so that listing a colour under another operation moves it there.
+fn replace_lists<const N: usize>(
+    lists: [&mut Vec<Colour>; N],
+    replacements: [Option<Vec<Colour>>; N],
+) {
+    let moved: Vec<Colour> = replacements.iter().flatten().flatten().copied().collect();
+    for (list, replacement) in lists.into_iter().zip(replacements) {
+        match replacement {
+            Some(colours) => *list = colours,
+            None => list.retain(|colour| !moved.contains(colour)),
         }
     }
 }
 
 fn user_file() -> Option<PathBuf> {
+    // The base directory specification says to ignore relative paths.
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
     Some(config_home.join(USER_FILE))
 }
@@ -318,12 +365,28 @@ mod tests {
     }
 
     #[test]
+    fn listing_a_colour_moves_it() {
+        let config =
+            Config::from_toml("[stroke]\ncut = [\"#ff0000\", \"#0000ff\"]\n", "test").unwrap();
+        assert_eq!(
+            config.stroke_operation(&colour(0, 0, 0xff)),
+            StrokeOperation::Cut
+        );
+        assert_eq!(
+            config.stroke_operation(&colour(0, 0xa0, 0)),
+            StrokeOperation::Cut,
+            "other strokes still cut"
+        );
+    }
+
+    #[test]
     fn invalid_files_are_errors() {
         let errors = [
+            "[stroke]\nscore = [\"#+f0000\"]\n",
+            "[stroke]\ncut = [\"#ff0000\"]\nscore = [\"#ff0000\"]\n",
             "[stroke]\nscore = [\"blue\"]\n",
             "[stroke]\nscroe = [\"#0000ff\"]\n",
             "[stroke]\nother = \"engrave\"\n",
-            "[fill]\nignore = [\"#000000\"]\n",
         ];
         for text in errors {
             assert!(Config::from_toml(text, "test").is_err(), "{text}");
