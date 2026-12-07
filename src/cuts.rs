@@ -460,11 +460,30 @@ fn open_region(
     let mut queue = VecDeque::from([outer_face]);
     while let Some(face) = queue.pop_front() {
         for across in adjacency.across.get(&face).into_iter().flatten() {
-            let is_open = outlining.contains(&across.edge)
+            let is_crossable = outlining.contains(&across.edge)
                 && (face == outer_face || !drawn.closed_edges.contains(&across.edge));
-            if is_open && reached.insert(across.face) {
+            if is_crossable && reached.insert(across.face) {
                 queue.push_back(across.face);
             }
+        }
+    }
+    for enclosed in enclosed_groups(outer_face, adjacency, &reached) {
+        let mut bordering: HashSet<Face> = HashSet::new();
+        let mut is_crossed = false;
+        for &face in &enclosed {
+            for across in adjacency.across.get(&face).into_iter().flatten() {
+                if reached.contains(&across.face) {
+                    bordering.insert(across.face);
+                } else if outlining.contains(&across.edge) {
+                    is_crossed = true;
+                }
+            }
+        }
+        // A hole within one piece, or one that open cuts run through (a finger notch on the
+        // line between two pieces), is inside the region; a closed part among several pieces
+        // drawn as lines is not.
+        if bordering.len() == 1 || is_crossed {
+            reached.extend(enclosed);
         }
     }
     let in_region = |face: Face| face != outer_face && reached.contains(&face);
@@ -476,6 +495,41 @@ fn open_region(
         .collect();
     region.sort_unstable();
     region
+}
+
+/// The groups of faces outside `reached`, connected across any edge, that do not touch the outer
+/// face: those `reached` encloses.
+fn enclosed_groups(
+    outer_face: Face,
+    adjacency: &Adjacency,
+    reached: &HashSet<Face>,
+) -> Vec<Vec<Face>> {
+    let mut grouped: HashSet<Face> = HashSet::new();
+    let mut groups = Vec::new();
+    let mut faces: Vec<Face> = adjacency.across.keys().copied().collect();
+    faces.sort_unstable();
+    for start in faces {
+        if reached.contains(&start) || !grouped.insert(start) {
+            continue;
+        }
+        let mut group = vec![start];
+        let mut touches_outside = false;
+        let mut index = 0;
+        while let Some(&face) = group.get(index) {
+            index += 1;
+            for across in adjacency.across.get(&face).into_iter().flatten() {
+                if across.face == outer_face {
+                    touches_outside = true;
+                } else if !reached.contains(&across.face) && grouped.insert(across.face) {
+                    group.push(across.face);
+                }
+            }
+        }
+        if !touches_outside {
+            groups.push(group);
+        }
+    }
+    groups
 }
 
 impl Cuts {
@@ -1741,6 +1795,44 @@ mod tests {
             Closure::Open,
         );
         assert!((total_area_mm2(&cuts.join().unwrap()) - 950.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_bore_with_a_slit_in_a_part_drawn_as_lines_stays_a_hole() {
+        let mut cuts = Cuts::default();
+        cuts.add(&square(0.0, 0.0, 30.0), Closure::Closed);
+        cuts.add(
+            &[mm(30.0, 0.0), mm(60.0, 0.0), mm(60.0, 30.0), mm(30.0, 30.0)],
+            Closure::Open,
+        );
+        cuts.add(&square(40.0, 10.0, 10.0), Closure::Closed);
+        cuts.add(&[mm(45.0, 20.0), mm(45.0, 30.0)], Closure::Open);
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 1700.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_notch_on_the_line_between_pieces_drawn_as_lines_is_a_hole() {
+        let mut cuts = Cuts::default();
+        lines(&mut cuts, &square(0.0, 0.0, 30.0));
+        lines(&mut cuts, &square(30.0, 0.0, 30.0));
+        cuts.add(&square(25.0, 10.0, 10.0), Closure::Closed);
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 1700.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_closed_part_among_pieces_drawn_as_lines_stays() {
+        let mut cuts = Cuts::default();
+        for row in 0..3 {
+            for column in 0..3 {
+                let cell = square(20.0 * column as f32, 20.0 * row as f32, 20.0);
+                if (row, column) == (1, 1) {
+                    cuts.add(&cell, Closure::Closed);
+                } else {
+                    lines(&mut cuts, &cell);
+                }
+            }
+        }
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 3600.0).abs() < 0.5);
     }
 
     #[test]
