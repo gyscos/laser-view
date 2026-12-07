@@ -29,13 +29,14 @@ pub struct Sheet {
     pub contours: Vec<Polyline>,
     /// Cuts that do not close, such as living hinge slits.
     pub slits: Vec<Polyline>,
-    pub scores: Vec<Polyline>,
+    pub scores: Vec<Subpath>,
     pub engraves: Vec<Engrave>,
 }
 
-struct Subpath {
-    points: Polyline,
-    is_closed: bool,
+/// One stroked chain of points, such as a score line or a frame.
+pub struct Subpath {
+    pub points: Polyline,
+    pub is_closed: bool,
 }
 
 impl Sheet {
@@ -51,7 +52,7 @@ impl Sheet {
             .contours
             .iter()
             .chain(&self.slits)
-            .chain(&self.scores)
+            .chain(self.scores.iter().map(|score| &score.points))
             .flatten();
         let point_bounds = Rect::from_points(&points.copied().collect::<Vec<_>>());
         self.engraves
@@ -100,7 +101,7 @@ impl Sheet {
             match operation {
                 StrokeOperation::Cut if subpath.is_closed => self.contours.push(subpath.points),
                 StrokeOperation::Cut => self.slits.push(subpath.points),
-                StrokeOperation::Score => self.scores.push(subpath.points),
+                StrokeOperation::Score => self.scores.push(subpath),
                 StrokeOperation::Ignore => {}
             }
         }
@@ -203,13 +204,7 @@ fn weighted(points: &[Point], weights: &[f32]) -> Point {
 pub fn polygon_path(polylines: &[Polyline]) -> Option<Path> {
     let mut builder = PathBuilder::new();
     for points in polylines {
-        let Some((first, rest)) = points.split_first() else {
-            continue;
-        };
-        builder.move_to(first.x, first.y);
-        for point in rest {
-            builder.line_to(point.x, point.y);
-        }
+        append(&mut builder, points);
         builder.close();
     }
     builder.finish()
@@ -219,15 +214,32 @@ pub fn polygon_path(polylines: &[Polyline]) -> Option<Path> {
 pub fn polyline_path(polylines: &[Polyline]) -> Option<Path> {
     let mut builder = PathBuilder::new();
     for points in polylines {
-        let Some((first, rest)) = points.split_first() else {
-            continue;
-        };
-        builder.move_to(first.x, first.y);
-        for point in rest {
-            builder.line_to(point.x, point.y);
+        append(&mut builder, points);
+    }
+    builder.finish()
+}
+
+/// Builds one path out of subpaths, closing those that are closed.
+pub fn subpath_path(subpaths: &[Subpath]) -> Option<Path> {
+    let mut builder = PathBuilder::new();
+    for subpath in subpaths {
+        append(&mut builder, &subpath.points);
+        if subpath.is_closed {
+            builder.close();
         }
     }
     builder.finish()
+}
+
+/// Adds the points to the builder as a new subpath of straight segments.
+fn append(builder: &mut PathBuilder, points: &[Point]) {
+    let Some((first, rest)) = points.split_first() else {
+        return;
+    };
+    builder.move_to(first.x, first.y);
+    for point in rest {
+        builder.line_to(point.x, point.y);
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +280,24 @@ mod tests {
         assert_eq!(sheet.contours.len(), 1);
         assert!(sheet.scores.is_empty());
         assert!(sheet.engraves.is_empty());
+    }
+
+    #[test]
+    fn closed_scores_keep_their_closing_segment() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="50mm" viewBox="0 0 100 50">
+            <path d="M20 10 H80 V40 H20 Z" fill="none" stroke="#0000ff" stroke-width="0.1"/>
+        </svg>"##;
+        let sheet = sheet(svg);
+        let [frame] = sheet.scores.as_slice() else {
+            panic!("expected one score")
+        };
+        assert!(frame.is_closed);
+        let path = subpath_path(&sheet.scores).unwrap();
+        let closes = path
+            .segments()
+            .filter(|segment| *segment == PathSegment::Close)
+            .count();
+        assert_eq!(closes, 1);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use tiny_skia::{Color, FillRule, Mask, Paint, Path, Pixmap, Point, Rect, Stroke, Transform};
 
-use crate::sheet::{Polyline, Sheet, polygon_path, polyline_path};
+use crate::sheet::{Polyline, Sheet, polygon_path, polyline_path, subpath_path};
 
 /// SVG user units per millimetre, as usvg resolves `mm` lengths (96 dpi).
 pub const PX_PER_MM: f32 = 96.0 / 25.4;
@@ -286,9 +286,12 @@ fn draw_on_top(
         width: camera.line_px(),
         ..Stroke::default()
     };
-    for (polylines, colour) in [(&sheet.scores, SCORE), (&sheet.slits, SLIT)] {
-        let Some(path) = polyline_path(polylines).and_then(|path| path.transform(camera.top))
-        else {
+    let lines = [
+        (subpath_path(&sheet.scores), SCORE),
+        (polyline_path(&sheet.slits), SLIT),
+    ];
+    for (path, colour) in lines {
+        let Some(path) = path.and_then(|path| path.transform(camera.top)) else {
             continue;
         };
         pixmap.stroke_path(
