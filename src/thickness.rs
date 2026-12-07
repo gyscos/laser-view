@@ -102,7 +102,7 @@ fn from_name(file_name: &str) -> Option<f32> {
         let digits_start = number
             .char_indices()
             .rev()
-            .find(|(_, c)| !(c.is_ascii_digit() || *c == '.'))
+            .find(|(_, c)| !(c.is_ascii_digit() || *c == '.' || *c == ','))
             .map_or(0, |(index, c)| index + c.len_utf8());
         // `300x5mm` is the size of a part.
         let is_part_size = number[..digits_start]
@@ -112,7 +112,9 @@ fn from_name(file_name: &str) -> Option<f32> {
         if is_part_size {
             return None;
         }
-        let mm = number[digits_start..].parse::<f32>().ok()? * unit.mm;
+        // A decimal comma, as in `3,5mm`, is a decimal point.
+        let digits = number[digits_start..].replace(',', ".");
+        let mm = digits.parse::<f32>().ok()? * unit.mm;
         return (mm > 0.0 && mm <= MAX_NAME_MM).then_some(mm);
     }
     None
@@ -135,6 +137,7 @@ mod tests {
             Some(0.125 * MM_PER_INCH)
         );
         assert_eq!(from_name("panel 6 mm.laser.svg"), Some(6.0));
+        assert_eq!(from_name("box 3,5mm.laser.svg"), Some(3.5));
         assert_eq!(from_name("foam insert.svg"), None);
         assert_eq!(from_name("main.laser.svg"), None);
         assert_eq!(from_name("board4_U1_U2.laser.svg"), None);
