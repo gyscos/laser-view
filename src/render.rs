@@ -4,11 +4,11 @@
 //! the SVG, offset vertically by the projected thickness: parts are drawn as their cut walls, back
 //! to front, then their top face with the engraves and scores on it.
 
-use std::borrow::Cow;
+use tiny_skia::{
+    Color, FillRule, Mask, Paint, Path, PathSegment, Pixmap, Point, Rect, Stroke, Transform,
+};
 
-use tiny_skia::{Color, FillRule, Mask, Paint, Path, Pixmap, Point, Rect, Stroke, Transform};
-
-use crate::sheet::{PX_PER_MM, Polyline, Sheet, polygon_path, polyline_path, subpath_path};
+use crate::sheet::{Closure, PX_PER_MM, Polyline, Sheet, polyline_path, subpath_path};
 
 /// Rotation of the sheet about the vertical axis, in degrees.
 const YAW_DEG: f32 = -12.0;
@@ -25,9 +25,10 @@ const MIN_WALL_STEPS: usize = 4;
 const SHADOW_OFFSET_FRACTION: f32 = 0.6;
 /// Margin of the plain board drawn under marks that no part holds, in millimetres.
 const BOARD_MARGIN_MM: f32 = 5.0;
-/// Smallest fraction of the area around all marks that the closed cuts must span to be the parts;
-/// below it, they are holes in a plain board (calibration and test files).
-const MIN_PARTS_FRACTION: f32 = 0.5;
+/// Larger side of the mask that tells whether marks lie on the parts, in mask pixels.
+const PARTS_MASK_PX: f32 = 1024.0;
+/// Distance from the parts under which a mark still counts as on them, in mask pixels.
+const ON_PART_TOLERANCE_PX: i64 = 2;
 /// Width of a score or slit on the material, in millimetres.
 const BEAM_WIDTH_MM: f32 = 0.2;
 /// Narrowest drawn line, in thumbnail pixels.
@@ -37,6 +38,9 @@ const RIM_PX: f32 = 0.75;
 /// Width of the outline drawn around each wall in its own colour, which hides the anti-aliasing
 /// seams between neighbouring walls, in thumbnail pixels.
 const SEAM_PX: f32 = 0.5;
+/// Most pixels covered by the bounding boxes of the walls and engraves, as a multiple of the image
+/// area: it bounds the time a drawing takes, far above what real sheets need.
+const MAX_COVER_PER_PIXEL: f32 = 2000.0;
 
 const WOOD: [u8; 3] = [0xdc, 0xb6, 0x8a];
 const CHARRED_EDGE: [u8; 3] = [0x6a, 0x45, 0x2a];
@@ -54,26 +58,38 @@ const AMBIENT: f32 = 0.55;
 pub enum Error {
     /// The SVG has nothing to cut, score or engrave.
     Empty,
-    /// The sheet is too large to project into a thumbnail.
+    /// The sheet cannot be projected into an image: too large or degenerate.
     Projection,
-    /// The image cannot be allocated: zero or too large.
+    /// An image or mask cannot be allocated: zero or too large.
     Size { width_px: u32, height_px: u32 },
+    /// Drawing would take too long.
+    TooComplex,
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => write!(f, "nothing to cut, score or engrave"),
-            Self::Projection => write!(f, "the sheet is too large to draw"),
+            Self::Projection => write!(f, "the sheet cannot be drawn: too large or degenerate"),
             Self::Size {
                 width_px,
                 height_px,
             } => write!(f, "cannot make a {width_px}x{height_px} px image"),
+            Self::TooComplex => write!(f, "the drawing is too complex to draw"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// What the top face of the drawing is.
+enum Layout<'a> {
+    /// The loops of the cuts, which hold every mark.
+    Parts(&'a [Polyline]),
+    /// A plain board around all the marks, as some lie outside every part (calibration and
+    /// test files): the cuts are drawn as lines on it.
+    Board(Polyline),
+}
 
 /// Placement of the sheet in the thumbnail.
 struct Camera {
@@ -112,6 +128,9 @@ impl Camera {
                 scale = scale_for(rise);
             }
         }
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
 
         let shadow = rise * SHADOW_OFFSET_FRACTION;
         let content_width = (projected.width() + shadow) * scale;
@@ -143,13 +162,19 @@ impl Camera {
 
 /// Draws the sheet cut from material `thickness_mm` thick, with its larger side `size_px` long.
 pub fn draw(sheet: &Sheet, thickness_mm: f32, size_px: u32) -> Result<Pixmap, Error> {
-    let outline = outline(sheet).ok_or(Error::Empty)?;
-    let material = polygon_path(&outline).ok_or(Error::Empty)?;
+    let layout = layout(sheet)?;
+    let outline: &[Polyline] = match &layout {
+        Layout::Parts(contours) => contours,
+        Layout::Board(board) => std::slice::from_ref(board),
+    };
+    let material = polyline_path(outline, Closure::Closed).ok_or(Error::Empty)?;
     let camera = Camera::fit(&material, thickness_mm, size_px).ok_or(Error::Projection)?;
     let mut pixmap = Pixmap::new(camera.width_px, camera.height_px).ok_or(Error::Size {
         width_px: camera.width_px,
         height_px: camera.height_px,
     })?;
+    let walls = walls(&camera, outline);
+    check_cover(&pixmap, &camera, &walls, sheet)?;
 
     pixmap.fill_path(
         &material,
@@ -158,7 +183,7 @@ pub fn draw(sheet: &Sheet, thickness_mm: f32, size_px: u32) -> Result<Pixmap, Er
         camera.shadow,
         None,
     );
-    draw_walls(&mut pixmap, &camera, &outline);
+    draw_walls(&mut pixmap, walls);
     pixmap.fill_path(
         &material,
         &paint_rgb(WOOD),
@@ -166,19 +191,15 @@ pub fn draw(sheet: &Sheet, thickness_mm: f32, size_px: u32) -> Result<Pixmap, Er
         camera.top,
         None,
     );
-    draw_on_top(&mut pixmap, &camera, sheet, &material);
+    draw_on_top(&mut pixmap, &camera, sheet, &material, &layout)?;
     Ok(pixmap)
 }
 
-/// Closed contours of the parts. When they span only a small part of the drawing (or there are
-/// none), they are holes in a plain board around all the marks.
-fn outline(sheet: &Sheet) -> Option<Cow<'_, [Polyline]>> {
-    let bounds = sheet.bounds()?;
-    let parts_fraction = sheet
-        .contour_bounds()
-        .map_or(0.0, |parts| area(&parts) / area(&bounds));
-    if parts_fraction >= MIN_PARTS_FRACTION {
-        return Some(Cow::Borrowed(&sheet.contours));
+/// The parts, or a board when some marks lie outside every part.
+fn layout(sheet: &Sheet) -> Result<Layout<'_>, Error> {
+    let bounds = sheet.bounds().ok_or(Error::Empty)?;
+    if !has_loose_marks(sheet, bounds)? {
+        return Ok(Layout::Parts(&sheet.contours));
     }
     let margin = BOARD_MARGIN_MM * PX_PER_MM;
     let board = Rect::from_ltrb(
@@ -186,20 +207,66 @@ fn outline(sheet: &Sheet) -> Option<Cow<'_, [Polyline]>> {
         bounds.top() - margin,
         bounds.right() + margin,
         bounds.bottom() + margin,
-    )?;
-    let corners = [
+    )
+    .ok_or(Error::Projection)?;
+    Ok(Layout::Board(vec![
         Point::from_xy(board.left(), board.top()),
         Point::from_xy(board.right(), board.top()),
         Point::from_xy(board.right(), board.bottom()),
         Point::from_xy(board.left(), board.bottom()),
-    ];
-    let mut outline = sheet.contours.clone();
-    outline.push(corners.to_vec());
-    Some(Cow::Owned(outline))
+    ]))
 }
 
-fn area(rect: &Rect) -> f32 {
-    rect.width() * rect.height()
+/// Whether any slit, score or engrave lies outside every part, or there are no parts.
+fn has_loose_marks(sheet: &Sheet, bounds: Rect) -> Result<bool, Error> {
+    let Some(parts) = polyline_path(&sheet.contours, Closure::Closed) else {
+        return Ok(true);
+    };
+    let scale = PARTS_MASK_PX / bounds.width().max(bounds.height());
+    let width_px = (bounds.width() * scale).ceil() as u32 + 1;
+    let height_px = (bounds.height() * scale).ceil() as u32 + 1;
+    let mut mask = Mask::new(width_px, height_px).ok_or(Error::Size {
+        width_px,
+        height_px,
+    })?;
+    let to_mask = Transform::from_translate(-bounds.left(), -bounds.top()).post_scale(scale, scale);
+    mask.fill_path(&parts, FillRule::EvenOdd, false, to_mask);
+
+    let on_part = |point: Point| {
+        let x = ((point.x - bounds.left()) * scale) as i64;
+        let y = ((point.y - bounds.top()) * scale) as i64;
+        let range = -ON_PART_TOLERANCE_PX..=ON_PART_TOLERANCE_PX;
+        range.clone().any(|dy| {
+            range.clone().any(|dx| {
+                let (x, y) = (x + dx, y + dy);
+                let inside =
+                    (0..width_px as i64).contains(&x) && (0..height_px as i64).contains(&y);
+                inside && mask.data()[(y * width_px as i64 + x) as usize] > 0
+            })
+        })
+    };
+    let line_points = sheet
+        .slits
+        .iter()
+        .flatten()
+        .chain(sheet.scores.iter().flat_map(|score| &score.points))
+        .copied();
+    let engrave_points = sheet
+        .engraves
+        .iter()
+        .flat_map(|engrave| end_points(&engrave.path));
+    Ok(!line_points.chain(engrave_points).all(on_part))
+}
+
+/// The points where the segments of `path` end, without the control points of curves.
+fn end_points(path: &Path) -> impl Iterator<Item = Point> + '_ {
+    path.segments().filter_map(|segment| match segment {
+        PathSegment::MoveTo(p)
+        | PathSegment::LineTo(p)
+        | PathSegment::QuadTo(_, p)
+        | PathSegment::CubicTo(_, _, p) => Some(p),
+        PathSegment::Close => None,
+    })
 }
 
 struct Wall {
@@ -210,9 +277,14 @@ struct Wall {
     brightness: f32,
 }
 
-/// Draws the wall under every cut edge, far ones first. Walls facing away from the viewer are
-/// hidden by the top face, which is drawn afterwards.
-fn draw_walls(pixmap: &mut Pixmap, camera: &Camera, outline: &[Polyline]) {
+impl Wall {
+    fn bounds(&self) -> Option<Rect> {
+        Rect::from_points(&self.corners)
+    }
+}
+
+/// The wall under every cut edge, far ones first.
+fn walls(camera: &Camera, outline: &[Polyline]) -> Vec<Wall> {
     let yaw = Transform::from_rotate(YAW_DEG);
     let mut walls: Vec<Wall> = outline
         .iter()
@@ -225,12 +297,40 @@ fn draw_walls(pixmap: &mut Pixmap, camera: &Camera, outline: &[Polyline]) {
         })
         .collect();
     walls.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+    walls
+}
+
+/// Fails if the walls and engraves would cover too many pixels, overlaps counted each time.
+fn check_cover(
+    pixmap: &Pixmap,
+    camera: &Camera,
+    walls: &[Wall],
+    sheet: &Sheet,
+) -> Result<(), Error> {
+    let area = |rect: Rect| rect.width() * rect.height();
+    let wall_cover: f32 = walls.iter().filter_map(Wall::bounds).map(area).sum();
+    let engrave_cover: f32 = sheet
+        .engraves
+        .iter()
+        .filter_map(|engrave| engrave.path.bounds().transform(camera.top))
+        .map(area)
+        .sum();
+    let budget = MAX_COVER_PER_PIXEL * (pixmap.width() * pixmap.height()) as f32;
+    if wall_cover + engrave_cover > budget {
+        return Err(Error::TooComplex);
+    }
+    Ok(())
+}
+
+/// Draws the walls in order. Walls facing away from the viewer are hidden by the top face, which
+/// is drawn afterwards.
+fn draw_walls(pixmap: &mut Pixmap, walls: Vec<Wall>) {
     let seam = Stroke {
         width: SEAM_PX,
         ..Stroke::default()
     };
     for wall in walls {
-        let Some(path) = polygon_path(&[wall.corners.to_vec()]) else {
+        let Some(path) = polyline_path(&[wall.corners.to_vec()], Closure::Closed) else {
             continue;
         };
         let [r, g, b] = CHARRED_EDGE.map(|c| (c as f32 * wall.brightness).round() as u8);
@@ -269,26 +369,41 @@ fn wall(camera: &Camera, yaw: &Transform, a: Point, b: Point) -> Option<Wall> {
     })
 }
 
+/// A set of lines drawn on the top face.
+struct Lines {
+    path: Option<Path>,
+    colour: [u8; 3],
+}
+
 /// Draws the charred rims, engraves, scores and slits on the top face, clipped to the material.
-fn draw_on_top(pixmap: &mut Pixmap, camera: &Camera, sheet: &Sheet, material: &Path) {
-    let Some(mut mask) = Mask::new(pixmap.width(), pixmap.height()) else {
-        return;
-    };
+fn draw_on_top(
+    pixmap: &mut Pixmap,
+    camera: &Camera,
+    sheet: &Sheet,
+    material: &Path,
+    layout: &Layout,
+) -> Result<(), Error> {
+    let mut mask = Mask::new(pixmap.width(), pixmap.height()).ok_or(Error::Size {
+        width_px: pixmap.width(),
+        height_px: pixmap.height(),
+    })?;
     mask.fill_path(material, FillRule::EvenOdd, true, camera.top);
 
     let rim = Stroke {
         width: RIM_PX,
         ..Stroke::default()
     };
-    if let Some(edges) = material.clone().transform(camera.top) {
-        pixmap.stroke_path(
-            &edges,
-            &paint(RIM),
-            &rim,
-            Transform::identity(),
-            Some(&mask),
-        );
-    }
+    let edges = material
+        .clone()
+        .transform(camera.top)
+        .ok_or(Error::Projection)?;
+    pixmap.stroke_path(
+        &edges,
+        &paint(RIM),
+        &rim,
+        Transform::identity(),
+        Some(&mask),
+    );
     for engrave in &sheet.engraves {
         pixmap.fill_path(
             &engrave.path,
@@ -302,14 +417,29 @@ fn draw_on_top(pixmap: &mut Pixmap, camera: &Camera, sheet: &Sheet, material: &P
         width: camera.line_px(),
         ..Stroke::default()
     };
+    let cut_loops = match layout {
+        Layout::Parts(_) => None,
+        Layout::Board(_) => polyline_path(&sheet.contours, Closure::Closed),
+    };
     let lines = [
-        (subpath_path(&sheet.scores), SCORE),
-        (polyline_path(&sheet.slits), SLIT),
+        Lines {
+            path: subpath_path(&sheet.scores),
+            colour: SCORE,
+        },
+        Lines {
+            path: polyline_path(&sheet.slits, Closure::Open),
+            colour: SLIT,
+        },
+        Lines {
+            path: cut_loops,
+            colour: SLIT,
+        },
     ];
-    for (path, colour) in lines {
-        let Some(path) = path.and_then(|path| path.transform(camera.top)) else {
+    for Lines { path, colour } in lines {
+        let Some(path) = path else {
             continue;
         };
+        let path = path.transform(camera.top).ok_or(Error::Projection)?;
         pixmap.stroke_path(
             &path,
             &paint_rgb(colour),
@@ -318,6 +448,7 @@ fn draw_on_top(pixmap: &mut Pixmap, camera: &Camera, sheet: &Sheet, material: &P
             Some(&mask),
         );
     }
+    Ok(())
 }
 
 fn paint_rgb([r, g, b]: [u8; 3]) -> Paint<'static> {
@@ -399,18 +530,31 @@ mod tests {
     }
 
     #[test]
-    fn small_closed_cuts_among_loose_marks_are_holes_in_a_board() {
+    fn marks_outside_the_parts_are_drawn_on_a_board() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
             <path d="M10 10 H90 M10 90 H90" fill="none" stroke="#0000ff" stroke-width="0.1"/>
-            <rect x="45" y="45" width="10" height="10" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+            <rect x="40" y="40" width="20" height="20" fill="none" stroke="#ff0000" stroke-width="0.1"/>
         </svg>"##;
         let pixmap = render_svg(svg, 256);
-        let (cx, cy) = (pixmap.width() / 2, pixmap.height() / 2);
-        assert_eq!(alpha_at(&pixmap, cx, cy), 0, "the small cut is a hole");
         assert_eq!(
-            alpha_at(&pixmap, cx, pixmap.height() / 4),
+            alpha_at(&pixmap, pixmap.width() / 2, pixmap.height() / 4),
             255,
-            "the board is solid"
+            "the board around the scores is solid"
+        );
+    }
+
+    #[test]
+    fn marks_on_the_parts_keep_the_parts() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+            <rect x="0" y="0" width="100" height="100" fill="none" stroke="#00a000" stroke-width="0.1"/>
+            <rect x="30" y="30" width="40" height="40" fill="none" stroke="#ff0000" stroke-width="0.1"/>
+            <path d="M10 10 H90" fill="none" stroke="#0000ff" stroke-width="0.1"/>
+        </svg>"##;
+        let pixmap = render_svg(svg, 256);
+        assert_eq!(
+            alpha_at(&pixmap, pixmap.width() / 2, pixmap.height() / 2),
+            0,
+            "the hole stays empty"
         );
     }
 

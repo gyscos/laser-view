@@ -170,21 +170,21 @@ impl Config {
     /// Reads the configuration at `path`, or else the user's, or else the system one, or else
     /// uses the default. Only an explicit `path` has to exist.
     pub fn load(path: Option<&Path>) -> Result<Self, Error> {
-        let path = match path {
-            Some(path) => Some(path.to_path_buf()),
-            None => [user_file(), Some(PathBuf::from(SYSTEM_FILE))]
-                .into_iter()
-                .flatten()
-                .find(|path| path.is_file()),
-        };
-        let Some(path) = path else {
-            return Ok(Self::default());
-        };
-        let text = std::fs::read_to_string(&path).map_err(|source| Error::Read {
-            path: path.clone(),
-            source,
-        })?;
-        Self::from_toml(&text, &path.display().to_string())
+        if let Some(path) = path {
+            let text = read(path)?;
+            return Self::from_toml(&text, &path.display().to_string());
+        }
+        for path in [user_file(), Some(PathBuf::from(SYSTEM_FILE))]
+            .into_iter()
+            .flatten()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => return Self::from_toml(&text, &path.display().to_string()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(Error::Read { path, source }),
+            }
+        }
+        Ok(Self::default())
     }
 
     /// Parses `text`, read from `origin`, over the default configuration: keys it leaves out keep
@@ -221,14 +221,21 @@ impl Config {
             return self.stroke.other;
         };
         let rules = &self.stroke;
-        [
-            (&rules.cut, StrokeOperation::Cut),
-            (&rules.score, StrokeOperation::Score),
-            (&rules.ignore, StrokeOperation::Ignore),
-        ]
-        .into_iter()
-        .find(|(colours, _)| colours.contains(&Colour(*colour)))
-        .map_or(rules.other, |(_, operation)| operation)
+        let listed = [
+            Rule {
+                colours: &rules.cut,
+                operation: StrokeOperation::Cut,
+            },
+            Rule {
+                colours: &rules.score,
+                operation: StrokeOperation::Score,
+            },
+            Rule {
+                colours: &rules.ignore,
+                operation: StrokeOperation::Ignore,
+            },
+        ];
+        operation_of(Colour(*colour), &listed, rules.other)
     }
 
     pub fn fill_operation(&self, paint: &Paint) -> FillOperation {
@@ -236,13 +243,17 @@ impl Config {
             return self.fill.other;
         };
         let rules = &self.fill;
-        [
-            (&rules.engrave, FillOperation::Engrave),
-            (&rules.ignore, FillOperation::Ignore),
-        ]
-        .into_iter()
-        .find(|(colours, _)| colours.contains(&Colour(*colour)))
-        .map_or(rules.other, |(_, operation)| operation)
+        let listed = [
+            Rule {
+                colours: &rules.engrave,
+                operation: FillOperation::Engrave,
+            },
+            Rule {
+                colours: &rules.ignore,
+                operation: FillOperation::Ignore,
+            },
+        ];
+        operation_of(Colour(*colour), &listed, rules.other)
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -255,6 +266,24 @@ impl Config {
         check_disjoint("stroke", &stroke)?;
         check_disjoint("fill", &fill)
     }
+}
+
+/// The colours that map to one operation.
+struct Rule<'a, Operation> {
+    colours: &'a [Colour],
+    operation: Operation,
+}
+
+/// The operation of the first rule listing `colour`, or else `other`.
+fn operation_of<Operation: Copy>(
+    colour: Colour,
+    rules: &[Rule<Operation>],
+    other: Operation,
+) -> Operation {
+    rules
+        .iter()
+        .find(|rule| rule.colours.contains(&colour))
+        .map_or(other, |rule| rule.operation)
 }
 
 fn check_disjoint(section: &'static str, lists: &[&[Colour]]) -> Result<(), Error> {
@@ -283,6 +312,13 @@ fn replace_lists<const N: usize>(
             None => list.retain(|colour| !moved.contains(colour)),
         }
     }
+}
+
+fn read(path: &Path) -> Result<String, Error> {
+    std::fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn user_file() -> Option<PathBuf> {

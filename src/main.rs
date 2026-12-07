@@ -1,11 +1,13 @@
 //! Previews of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores.
 
 mod config;
+mod cuts;
 mod render;
 mod sheet;
 mod thickness;
 
 use std::error::Error;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -14,6 +16,10 @@ use clap::Parser;
 use crate::config::Config;
 use crate::sheet::Sheet;
 use crate::thickness::Thickness;
+
+/// Largest SVG file read, in bytes: parsing takes up to about twenty times its size in memory, and
+/// laser cutting files are rarely above a megabyte.
+const MAX_FILE_BYTES: u64 = 16 << 20;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -57,26 +63,62 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         unreachable!("clap requires the input and output without --print-default-config");
     };
     let config = Config::load(args.config.as_deref())?;
-    let data = std::fs::read(input).map_err(|error| context(input, error))?;
-    let text = std::str::from_utf8(&data).map_err(|error| context(input, error))?;
+    let pixmap = draw_file(input, &config, args.size).map_err(|source| FileError {
+        path: input.clone(),
+        source,
+    })?;
+    pixmap.save_png(output).map_err(|source| FileError {
+        path: output.clone(),
+        source: source.into(),
+    })?;
+    Ok(())
+}
+
+/// Draws the SVG file at `input` with its larger side `size_px` long.
+fn draw_file(
+    input: &Path,
+    config: &Config,
+    size_px: u32,
+) -> Result<tiny_skia::Pixmap, Box<dyn Error>> {
+    let mut data = Vec::new();
+    std::fs::File::open(input)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!("larger than {} MiB", MAX_FILE_BYTES >> 20).into());
+    }
+    let text = std::str::from_utf8(&data)?;
     let xml = roxmltree::Document::parse_with_options(
         text,
         roxmltree::ParsingOptions {
             allow_dtd: true,
             ..roxmltree::ParsingOptions::default()
         },
-    )
-    .map_err(|error| context(input, error))?;
+    )?;
     let thickness = Thickness::of_file(input, xml.root_element())?;
     let tree = usvg::Tree::from_xmltree(&xml, &svg_options())?;
-    let sheet = Sheet::from_tree(&tree, &config)?;
-    let pixmap = render::draw(&sheet, thickness.mm(), args.size)?;
-    pixmap.save_png(output)?;
-    Ok(())
+    drop(xml);
+    let sheet = Sheet::from_tree(&tree, config)?;
+    Ok(render::draw(&sheet, thickness.mm(), size_px)?)
 }
 
-fn context(path: &Path, error: impl std::fmt::Display) -> String {
-    format!("{}: {error}", path.display())
+/// An error about a file.
+#[derive(Debug)]
+struct FileError {
+    path: PathBuf,
+    source: Box<dyn Error>,
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.source)
+    }
+}
+
+impl Error for FileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
 }
 
 /// SVG parsing options that never load the files images refer to: images are not drawn, and a

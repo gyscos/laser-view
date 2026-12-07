@@ -1,11 +1,10 @@
 //! Laser operations read from an SVG, classified by colour.
 
-use std::collections::{HashMap, HashSet};
-
 use tiny_skia::{FillRule, Path, PathBuilder, PathSegment, PathSegmentsIter, Point, Rect};
 use usvg::Node;
 
 use crate::config::{Config, FillOperation, StrokeOperation};
+use crate::cuts::{self, Cuts};
 
 /// SVG user units per millimetre, as usvg resolves `mm` lengths (96 dpi).
 pub const PX_PER_MM: f32 = 96.0 / 25.4;
@@ -14,13 +13,6 @@ pub const PX_PER_MM: f32 = 96.0 / 25.4;
 const FLATTEN_STEP_PX: f32 = 2.0;
 /// Most chords a single curve segment is split into.
 const MAX_CHORDS_PER_CURVE: usize = 64;
-/// Distance under which two cut ends count as joined, in millimetres: the beam cuts through a
-/// narrower gap.
-const JOIN_TOLERANCE_MM: f32 = 0.1;
-/// Grid on which closed cuts are compared to find duplicates, in millimetres.
-const DUPLICATE_GRID_MM: f32 = 0.01;
-/// Smallest area enclosed by a part, in square millimetres; closed cuts around less are slits.
-const MIN_PART_AREA_MM2: f32 = 0.01;
 /// Most points in a sheet, counting cuts and scores after flattening and engrave outlines. It
 /// bounds the time and memory a render takes: real sheets have a few tens of thousands.
 const MAX_POINTS: usize = 500_000;
@@ -51,9 +43,9 @@ pub struct Subpath {
 /// Everything the laser does to a sheet, in SVG pixels (96 per inch).
 #[derive(Default)]
 pub struct Sheet {
-    /// Closed cuts, each listed once: the material is their even-odd interior.
+    /// Loops of cut lines: the material is their even-odd interior.
     pub contours: Vec<Polyline>,
-    /// Cuts that do not close, such as living hinge slits.
+    /// Cuts that enclose nothing, such as living hinge slits.
     pub slits: Vec<Polyline>,
     pub scores: Vec<Subpath>,
     pub engraves: Vec<Engrave>,
@@ -61,7 +53,11 @@ pub struct Sheet {
 
 #[derive(Debug)]
 pub enum Error {
-    TooComplex { max_points: usize },
+    TooComplex {
+        max_points: usize,
+    },
+    /// A path has coordinates that are not finite once transformed.
+    Coordinates,
 }
 
 impl std::fmt::Display for Error {
@@ -70,6 +66,7 @@ impl std::fmt::Display for Error {
             Self::TooComplex { max_points } => {
                 write!(f, "the drawing has more than {max_points} points")
             }
+            Self::Coordinates => write!(f, "a path has coordinates out of range"),
         }
     }
 }
@@ -79,8 +76,7 @@ impl std::error::Error for Error {}
 /// Operations as read from the SVG, before cuts are joined.
 #[derive(Default)]
 struct Marks {
-    closed_cuts: Vec<Polyline>,
-    open_cuts: Vec<Polyline>,
+    cuts: Cuts,
     scores: Vec<Subpath>,
     engraves: Vec<Engrave>,
     point_count: usize,
@@ -90,28 +86,13 @@ impl Sheet {
     pub fn from_tree(tree: &usvg::Tree, config: &Config) -> Result<Self, Error> {
         let mut marks = Marks::default();
         marks.add_group(tree.root(), config)?;
-        let mut sheet = Self {
+        let cuts = marks.cuts.join();
+        Ok(Self {
+            contours: cuts.loops,
+            slits: cuts.slits,
             scores: marks.scores,
             engraves: marks.engraves,
-            ..Self::default()
-        };
-        let closed = marks.closed_cuts.into_iter().map(|points| Subpath {
-            points,
-            closure: Closure::Closed,
-        });
-        let mut seen = HashSet::new();
-        for cut in Chains::new(marks.open_cuts).chain(closed) {
-            match cut.closure {
-                Closure::Open => sheet.slits.push(cut.points),
-                Closure::Closed if area_mm2(&cut.points) < MIN_PART_AREA_MM2 => {
-                    sheet.slits.push(cut.points);
-                }
-                // The same outline cut twice still makes one part.
-                Closure::Closed if !seen.insert(outline_key(&cut.points)) => {}
-                Closure::Closed => sheet.contours.push(cut.points),
-            }
-        }
-        Ok(sheet)
+        })
     }
 
     /// Bounds of every operation; `None` for a sheet with nothing to cut, score or engrave.
@@ -128,11 +109,6 @@ impl Sheet {
             .map(|engrave| engrave.path.bounds())
             .chain(point_bounds)
             .reduce(|a, b| union(&a, &b))
-    }
-
-    /// Bounds of the closed cuts; `None` without any.
-    pub fn contour_bounds(&self) -> Option<Rect> {
-        point_bounds(self.contours.iter().flatten())
     }
 }
 
@@ -154,20 +130,19 @@ impl Marks {
         if !path.is_visible() {
             return Ok(());
         }
-        let Some(data) = path.data().clone().transform(path.abs_transform()) else {
-            return Ok(());
-        };
+        let data = path
+            .data()
+            .clone()
+            .transform(path.abs_transform())
+            .ok_or(Error::Coordinates)?;
         if let Some(stroke) = path.stroke() {
             let operation = config.stroke_operation(stroke.paint());
             for subpath in Flatten::new(&data) {
-                self.count(subpath.points.len())?;
-                match (operation, subpath.closure) {
-                    (StrokeOperation::Cut, Closure::Closed) => {
-                        self.closed_cuts.push(subpath.points)
-                    }
-                    (StrokeOperation::Cut, Closure::Open) => self.open_cuts.push(subpath.points),
-                    (StrokeOperation::Score, _) => self.scores.push(subpath),
-                    (StrokeOperation::Ignore, _) => {}
+                self.add_points(subpath.points.len())?;
+                match operation {
+                    StrokeOperation::Cut => self.cuts.add(&subpath.points, subpath.closure),
+                    StrokeOperation::Score => self.scores.push(subpath),
+                    StrokeOperation::Ignore => {}
                 }
             }
         }
@@ -177,7 +152,7 @@ impl Marks {
         if config.fill_operation(fill.paint()) != FillOperation::Engrave {
             return Ok(());
         }
-        self.count(data.points().len())?;
+        self.add_points(data.points().len())?;
         let rule = match fill.rule() {
             usvg::FillRule::NonZero => FillRule::Winding,
             usvg::FillRule::EvenOdd => FillRule::EvenOdd,
@@ -186,7 +161,8 @@ impl Marks {
         Ok(())
     }
 
-    fn count(&mut self, points: usize) -> Result<(), Error> {
+    /// Counts `points` more points, failing past the most a sheet may have.
+    fn add_points(&mut self, points: usize) -> Result<(), Error> {
         self.point_count += points;
         if self.point_count > MAX_POINTS {
             return Err(Error::TooComplex {
@@ -213,10 +189,6 @@ fn union(a: &Rect, b: &Rect) -> Rect {
     .expect("the union of two valid rectangles is valid")
 }
 
-fn join_tolerance_px() -> f32 {
-    JOIN_TOLERANCE_MM * PX_PER_MM
-}
-
 /// The subpaths of a path, with curves replaced by chords.
 struct Flatten<'a> {
     segments: PathSegmentsIter<'a>,
@@ -238,15 +210,15 @@ impl Iterator for Flatten<'_> {
     fn next(&mut self) -> Option<Subpath> {
         loop {
             let Some(segment) = self.segments.next() else {
-                return finish(std::mem::take(&mut self.points), Closure::Open);
+                return subpath(std::mem::take(&mut self.points), Closure::Open);
             };
             let last = self.points.last().copied();
             let done = match (segment, last) {
                 (PathSegment::MoveTo(p), _) => {
-                    finish(std::mem::replace(&mut self.points, vec![p]), Closure::Open)
+                    subpath(std::mem::replace(&mut self.points, vec![p]), Closure::Open)
                 }
                 (PathSegment::Close, _) => {
-                    finish(std::mem::take(&mut self.points), Closure::Closed)
+                    subpath(std::mem::take(&mut self.points), Closure::Closed)
                 }
                 (PathSegment::LineTo(p), _) => {
                     self.points.push(p);
@@ -274,13 +246,13 @@ impl Iterator for Flatten<'_> {
     }
 }
 
-/// A subpath out of `points`, closed if `closure` says so or its ends meet; `None` for a single
-/// point, even if repeated.
-fn finish(mut points: Polyline, closure: Closure) -> Option<Subpath> {
-    if points.len() < 2 {
-        return None;
-    }
-    let ends_meet = points[0].distance(points[points.len() - 1]) < join_tolerance_px();
+/// The subpath through `points`, closed if `closure` says so or the ends of three or more points
+/// meet; `None` for a single point, even if repeated.
+fn subpath(mut points: Polyline, closure: Closure) -> Option<Subpath> {
+    let first = *points.first()?;
+    // Two points are a segment, however short.
+    let ends_meet =
+        points.len() > 2 && first.distance(points[points.len() - 1]) < cuts::JOIN_TOLERANCE_PX;
     if ends_meet {
         points.pop();
     }
@@ -289,158 +261,6 @@ fn finish(mut points: Polyline, closure: Closure) -> Option<Subpath> {
     }
     let closure = if ends_meet { Closure::Closed } else { closure };
     Some(Subpath { points, closure })
-}
-
-/// Which end of a polyline.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Start,
-    Finish,
-}
-
-/// An end of one of the polylines being chained.
-#[derive(Clone, Copy)]
-struct End {
-    line: usize,
-    side: Side,
-}
-
-/// Cell of a grid of points, as integer coordinates.
-type Cell = [i64; 2];
-
-/// Open cuts joined end to end, as drawn by exporters that write each segment of an outline
-/// separately. A chain whose ends meet is closed.
-struct Chains {
-    lines: Vec<Option<Polyline>>,
-    /// The ends of the lines, on a grid whose cells are the join tolerance wide.
-    ends: HashMap<Cell, Vec<End>>,
-    next: usize,
-}
-
-impl Chains {
-    fn new(lines: Vec<Polyline>) -> Self {
-        let mut ends: HashMap<Cell, Vec<End>> = HashMap::new();
-        for (line, points) in lines.iter().enumerate() {
-            let sides = [(points.first(), Side::Start), (points.last(), Side::Finish)];
-            for (point, side) in sides {
-                let Some(point) = point else { continue };
-                ends.entry(end_cell(*point))
-                    .or_default()
-                    .push(End { line, side });
-            }
-        }
-        Self {
-            lines: lines.into_iter().map(Some).collect(),
-            ends,
-            next: 0,
-        }
-    }
-
-    /// An end of a line not yet chained that lies within the join tolerance of `point`.
-    fn end_near(&self, point: Point) -> Option<End> {
-        let [x, y] = end_cell(point);
-        let neighbours = (x - 1..=x + 1).flat_map(|x| (y - 1..=y + 1).map(move |y| [x, y]));
-        neighbours
-            .filter_map(|cell| self.ends.get(&cell))
-            .flatten()
-            .copied()
-            .find(|end| {
-                let Some(points) = &self.lines[end.line] else {
-                    return false;
-                };
-                let end_point = match end.side {
-                    Side::Start => points[0],
-                    Side::Finish => points[points.len() - 1],
-                };
-                end_point.distance(point) < join_tolerance_px()
-            })
-    }
-
-    /// Appends to `chain` the lines that continue it from its last point.
-    fn extend(&mut self, chain: &mut Polyline) {
-        while let Some(end) = chain.last().and_then(|last| self.end_near(*last)) {
-            let Some(mut line) = self.lines[end.line].take() else {
-                continue;
-            };
-            if end.side == Side::Finish {
-                line.reverse();
-            }
-            chain.extend(line.into_iter().skip(1));
-        }
-    }
-}
-
-impl Iterator for Chains {
-    type Item = Subpath;
-
-    fn next(&mut self) -> Option<Subpath> {
-        while self.next < self.lines.len() {
-            let index = self.next;
-            self.next += 1;
-            let Some(mut chain) = self.lines[index].take() else {
-                continue;
-            };
-            self.extend(&mut chain);
-            if chain[0].distance(chain[chain.len() - 1]) >= join_tolerance_px() {
-                chain.reverse();
-                self.extend(&mut chain);
-            }
-            if let Some(subpath) = finish(chain, Closure::Open) {
-                return Some(subpath);
-            }
-        }
-        None
-    }
-}
-
-fn end_cell(point: Point) -> Cell {
-    grid_cell(point, join_tolerance_px(), f32::floor)
-}
-
-fn grid_cell(point: Point, size_px: f32, to_integer: fn(f32) -> f32) -> Cell {
-    [
-        to_integer(point.x / size_px) as i64,
-        to_integer(point.y / size_px) as i64,
-    ]
-}
-
-/// Area enclosed by a closed polyline, in square millimetres.
-fn area_mm2(points: &[Point]) -> f32 {
-    let next = points.iter().cycle().skip(1);
-    let twice_area_px2: f32 = points
-        .iter()
-        .zip(next)
-        .map(|(a, b)| a.x * b.y - b.x * a.y)
-        .sum();
-    (twice_area_px2 / 2.0).abs() / (PX_PER_MM * PX_PER_MM)
-}
-
-/// The points of a closed polyline on the duplicate grid, from the same corner and in the same
-/// direction whatever the first point and direction of the cut.
-fn outline_key(points: &[Point]) -> Vec<Cell> {
-    let grid_px = DUPLICATE_GRID_MM * PX_PER_MM;
-    let mut cells: Vec<Cell> = points
-        .iter()
-        .map(|point| grid_cell(*point, grid_px, f32::round))
-        .collect();
-    let forward = from_smallest(&cells);
-    cells.reverse();
-    let backward = from_smallest(&cells);
-    forward.min(backward)
-}
-
-/// The cyclic sequence `cells`, rotated to start at its smallest cell.
-fn from_smallest(cells: &[Cell]) -> Vec<Cell> {
-    let start = cells
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, cell)| **cell)
-        .map_or(0, |(index, _)| index);
-    cells[start..]
-        .iter()
-        .chain(&cells[..start])
-        .copied()
-        .collect()
 }
 
 /// Number of chords for a curve, from the length of its control polygon.
@@ -475,21 +295,11 @@ fn weighted(points: &[Point], weights: &[f32]) -> Point {
     Point::from_xy(x, y)
 }
 
-/// Builds one path out of closed polylines.
-pub fn polygon_path(polylines: &[Polyline]) -> Option<Path> {
+/// Builds one path out of polylines, closing each if `closure` is closed.
+pub fn polyline_path(polylines: &[Polyline], closure: Closure) -> Option<Path> {
     let mut builder = PathBuilder::new();
     for points in polylines {
-        append(&mut builder, points);
-        builder.close();
-    }
-    builder.finish()
-}
-
-/// Builds one path out of open polylines.
-pub fn polyline_path(polylines: &[Polyline]) -> Option<Path> {
-    let mut builder = PathBuilder::new();
-    for points in polylines {
-        append(&mut builder, points);
+        append(&mut builder, points, closure);
     }
     builder.finish()
 }
@@ -498,22 +308,22 @@ pub fn polyline_path(polylines: &[Polyline]) -> Option<Path> {
 pub fn subpath_path(subpaths: &[Subpath]) -> Option<Path> {
     let mut builder = PathBuilder::new();
     for subpath in subpaths {
-        append(&mut builder, &subpath.points);
-        if subpath.closure == Closure::Closed {
-            builder.close();
-        }
+        append(&mut builder, &subpath.points, subpath.closure);
     }
     builder.finish()
 }
 
 /// Adds the points to the builder as a new subpath of straight segments.
-fn append(builder: &mut PathBuilder, points: &[Point]) {
+fn append(builder: &mut PathBuilder, points: &[Point], closure: Closure) {
     let Some((first, rest)) = points.split_first() else {
         return;
     };
     builder.move_to(first.x, first.y);
     for point in rest {
         builder.line_to(point.x, point.y);
+    }
+    if closure == Closure::Closed {
+        builder.close();
     }
 }
 
@@ -600,8 +410,35 @@ mod tests {
         let [outline] = sheet.contours.as_slice() else {
             panic!("expected one part, got {}", sheet.contours.len())
         };
-        assert!((area_mm2(outline) - 80.0 * 40.0).abs() < 1.0);
+        let bounds = Rect::from_points(outline).unwrap();
+        assert!(
+            (bounds.width() - 80.0 * PX_PER_MM).abs() < 0.5,
+            "{bounds:?}"
+        );
         assert_eq!(sheet.slits.len(), 1, "the line inside stays a slit");
+    }
+
+    #[test]
+    fn outlines_with_short_segments_close() {
+        // A corner rounded by lines shorter than the join tolerance, as DXF conversions write.
+        let corner: String = (0..8)
+            .map(|i| {
+                let angle = |i: usize| std::f32::consts::FRAC_PI_2 * i as f32 / 8.0;
+                let (a, b) = (angle(i), angle(i + 1));
+                format!(
+                    r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="#00a000" stroke-width="0.1"/>"##,
+                    89.5 + 0.5 * a.sin(),
+                    10.5 - 0.5 * a.cos(),
+                    89.5 + 0.5 * b.sin(),
+                    10.5 - 0.5 * b.cos(),
+                )
+            })
+            .collect();
+        let sheet = sheet(&svg(&format!(
+            r##"{corner}<path d="M90 10.5 V50 H10 V10 H89.5" fill="none" stroke="#00a000" stroke-width="0.1"/>"##
+        )));
+        assert_eq!(sheet.contours.len(), 1);
+        assert!(sheet.slits.is_empty());
     }
 
     #[test]

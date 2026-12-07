@@ -6,6 +6,8 @@ use std::path::Path;
 pub const ATTRIBUTE: &str = "data-laser-thickness";
 /// Thickness of sheets that state none, in millimetres (1/8 in plywood).
 pub const DEFAULT_MM: f32 = 3.0;
+/// Largest thickness the attribute may give, in millimetres: far above what a laser cuts.
+const MAX_ATTRIBUTE_MM: f32 = 100.0;
 /// Largest thickness read from a file name, in millimetres: a larger size at the end of a name is
 /// the size of a part rather than of the sheet.
 const MAX_NAME_MM: f32 = 25.0;
@@ -38,7 +40,7 @@ pub enum Thickness {
 
 #[derive(Debug)]
 pub enum Error {
-    /// The thickness attribute is not a positive number of millimetres.
+    /// The thickness attribute is not a number of millimetres in range.
     Attribute { value: String },
 }
 
@@ -47,7 +49,8 @@ impl std::fmt::Display for Error {
         match self {
             Self::Attribute { value } => write!(
                 f,
-                "invalid {ATTRIBUTE} {value:?}: expected a positive number of millimetres"
+                "invalid {ATTRIBUTE} {value:?}: expected a number of millimetres above 0 and up \
+                 to {MAX_ATTRIBUTE_MM}"
             ),
         }
     }
@@ -64,17 +67,14 @@ impl Thickness {
                 .trim()
                 .parse::<f32>()
                 .ok()
-                .filter(|mm| mm.is_finite() && *mm > 0.0)
+                .filter(|mm| *mm > 0.0 && *mm <= MAX_ATTRIBUTE_MM)
                 .ok_or_else(|| Error::Attribute {
                     value: value.to_string(),
                 })?;
             return Ok(Self::Attribute { mm });
         }
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        if let Some(mm) = from_name(file_name) {
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        if let Some(mm) = from_name(&file_name) {
             return Ok(Self::FileName { mm });
         }
         Ok(Self::Default)
@@ -100,13 +100,16 @@ fn from_name(file_name: &str) -> Option<f32> {
         };
         let number = number.trim_end_matches(' ');
         let digits_start = number
-            .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .map_or(0, |i| i + 1);
-        let follows_letter = number[..digits_start]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_digit() || *c == '.'))
+            .map_or(0, |(index, c)| index + c.len_utf8());
+        // `300x5mm` is the size of a part.
+        let is_part_size = number[..digits_start]
             .chars()
             .last()
-            .is_some_and(|c| c.is_ascii_alphabetic());
-        if follows_letter {
+            .is_some_and(|c| c.is_alphanumeric() || c == '×');
+        if is_part_size {
             return None;
         }
         let mm = number[digits_start..].parse::<f32>().ok()? * unit.mm;
@@ -144,6 +147,9 @@ mod tests {
         assert_eq!(from_name("panel 300x200mm.laser.svg"), None);
         assert_eq!(from_name("panel 300x5mm.laser.svg"), None);
         assert_eq!(from_name("cabin.laser.svg"), None);
+        assert_eq!(from_name("plaque 200×5mm.laser.svg"), None);
+        assert_eq!(from_name("box é3mm.svg"), None);
+        assert_eq!(from_name("étagère–3mm.laser.svg"), Some(3.0));
     }
 
     #[test]
@@ -155,7 +161,7 @@ mod tests {
 
     #[test]
     fn invalid_attributes_are_errors() {
-        for value in ["5.1mm", "0", "-3", "inf", "1e40", "NaN", ""] {
+        for value in ["5.1mm", "0", "-3", "inf", "1e40", "1e30", "NaN", ""] {
             let svg = format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" data-laser-thickness="{value}"/>"#
             );

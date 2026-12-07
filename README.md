@@ -25,15 +25,14 @@ nothing here is specific to it):
 
 Strokes in any other colour are drawn as cuts, and fills in any other colour as engraves.
 
-The parts are the even-odd interior of the closed cuts:
+The parts are the even-odd interior of the loops the cuts form. Cut ends closer than 0.1 mm
+join, so the loops close whatever way the outlines are written: in one path, as separate segments
+(as many DXF conversions do), with duplicate segments, or with an edge shared by neighbouring
+parts. Cuts that do not enclose anything (living hinges) are drawn as slits.
 
-- cuts whose ends meet within 0.1 mm are joined, so outlines written as separate segments (as
-  many DXF conversions do) still close;
-- an outline cut twice counts once;
-- cuts that do not close (living hinges) are drawn as slits.
-
-A file whose closed cuts span less than half of the drawing (calibration and test files) is drawn
-as a plain board around its marks, with the closed cuts as holes.
+When a score, slit or engrave lies outside every part (calibration and test files, labels on the
+offcut), or nothing is cut out, the sheet is drawn as a plain board around all the marks, with the
+cuts as lines on it.
 
 Text and images are left out, as laser software such as the Glowforge's only cuts paths: convert
 text to paths to cut, score or engrave it.
@@ -79,7 +78,8 @@ you did not mean.
 In order:
 
 1. a `data-laser-thickness` attribute on the root `<svg>`, in millimetres:
-   `<svg ... data-laser-thickness="5.1">`. A value that is not a positive number is an error;
+   `<svg ... data-laser-thickness="5.1">`. A value that is not a number above 0 and up to 100 is
+   an error;
 2. a size of at most 25 mm right before the extension: `drawer 5.4mm.laser.svg`,
    `shelf_0.125in.laser.svg`;
 3. 3 mm.
@@ -95,7 +95,8 @@ Walls are drawn at least 3 pixels high, so thin sheets still read as 3D in small
 laser-view --size 2048 part.laser.svg part.png
 ```
 
-`--size` is the length of the larger side of the image, in pixels.
+`--size` is the length of the larger side of the image, in pixels. Files over 16 MiB, or too
+complex to draw in a few seconds, are refused with an error.
 
 ## Installing
 
