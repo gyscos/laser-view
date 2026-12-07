@@ -39,6 +39,12 @@ shapes leave a hole where they overlap. Other open cuts divide the material into
 changing it, like the lines of a jigsaw puzzle; those that enclose nothing (living hinges) are
 slits.
 
+Pieces drawn as lines and holes in them can look alike, so size decides: a region inside such
+pieces, or on the line between them, that is less than half the size of each piece around it is a
+hole (a bore, a finger notch); a closed part among pieces of its size is a part. Some drawings
+stay ambiguous: a hole made of open arcs that only meet other lines, inside an outline that closes
+on its own, is drawn as a piece.
+
 When a score, slit or engrave lies entirely outside every part (calibration and test files,
 labels on the offcut), or nothing is cut out, the sheet is drawn as a plain board around all the
 marks, with the cuts as lines on it.
