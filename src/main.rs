@@ -17,6 +17,8 @@ use crate::config::Config;
 use crate::sheet::Sheet;
 use crate::thickness::Thickness;
 
+/// Largest image side, in pixels.
+const MAX_SIZE_PX: i64 = 8192;
 /// Largest SVG file read, in bytes: parsing takes up to about twenty times its size in memory, and
 /// laser cutting files are rarely above a megabyte.
 const MAX_FILE_BYTES: u64 = 16 << 20;
@@ -25,7 +27,7 @@ const MAX_FILE_BYTES: u64 = 16 << 20;
 #[command(version, about)]
 struct Args {
     /// Length of the larger side of the image, in pixels.
-    #[arg(short, long, default_value_t = 256)]
+    #[arg(short, long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..=MAX_SIZE_PX))]
     size: u32,
     /// Configuration file mapping colours to laser operations. Defaults to
     /// `$XDG_CONFIG_HOME/laser-view/config.toml`, then

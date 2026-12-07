@@ -4,7 +4,7 @@ use tiny_skia::{FillRule, Path, PathBuilder, PathSegment, PathSegmentsIter, Poin
 use usvg::Node;
 
 use crate::config::{Config, FillOperation, StrokeOperation};
-use crate::cuts::{self, Cuts};
+use crate::cuts::{self, Cuts, Segment};
 
 /// SVG user units per millimetre, as usvg resolves `mm` lengths (96 dpi).
 pub const PX_PER_MM: f32 = 96.0 / 25.4;
@@ -15,7 +15,7 @@ const FLATTEN_STEP_PX: f32 = 2.0;
 const MAX_CHORDS_PER_CURVE: usize = 64;
 /// Most points in a sheet, counting cuts and scores after flattening and engrave outlines. It
 /// bounds the time and memory a render takes: real sheets have a few tens of thousands.
-const MAX_POINTS: usize = 500_000;
+const MAX_POINTS: usize = 200_000;
 
 /// A chain of points in SVG pixels; a closed one does not repeat its first point.
 pub type Polyline = Vec<Point>;
@@ -43,19 +43,25 @@ pub struct Subpath {
 /// Everything the laser does to a sheet, in SVG pixels (96 per inch).
 #[derive(Default)]
 pub struct Sheet {
-    /// Loops of cut lines: the material is their even-odd interior.
-    pub contours: Vec<Polyline>,
-    /// Cuts that enclose nothing, such as living hinge slits.
-    pub slits: Vec<Polyline>,
+    /// Loops whose non-zero winding interior is the material.
+    pub material: Vec<Polyline>,
+    /// Cut edges with material on one side only, where walls stand.
+    pub walls: Vec<Segment>,
+    /// Cut lines through the material, such as living hinge slits, and lines that enclose nothing.
+    pub slits: Vec<Segment>,
+    /// Every cut edge.
+    pub cut_edges: Vec<Segment>,
     pub scores: Vec<Subpath>,
     pub engraves: Vec<Engrave>,
 }
 
 #[derive(Debug)]
 pub enum Error {
-    TooComplex {
+    TooManyPoints {
         max_points: usize,
     },
+    /// Joining the cuts would take too long.
+    TooComplex,
     /// A path has coordinates that are not finite once transformed.
     Coordinates,
 }
@@ -63,9 +69,10 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooComplex { max_points } => {
+            Self::TooManyPoints { max_points } => {
                 write!(f, "the drawing has more than {max_points} points")
             }
+            Self::TooComplex => write!(f, "the cuts are too complex to join"),
             Self::Coordinates => write!(f, "a path has coordinates out of range"),
         }
     }
@@ -86,10 +93,15 @@ impl Sheet {
     pub fn from_tree(tree: &usvg::Tree, config: &Config) -> Result<Self, Error> {
         let mut marks = Marks::default();
         marks.add_group(tree.root(), config)?;
-        let cuts = marks.cuts.join();
+        let cuts = marks
+            .cuts
+            .join()
+            .map_err(|cuts::TooComplex| Error::TooComplex)?;
         Ok(Self {
-            contours: cuts.loops,
+            material: cuts.material,
+            walls: cuts.walls,
             slits: cuts.slits,
+            cut_edges: cuts.edges,
             scores: marks.scores,
             engraves: marks.engraves,
         })
@@ -98,11 +110,10 @@ impl Sheet {
     /// Bounds of every operation; `None` for a sheet with nothing to cut, score or engrave.
     pub fn bounds(&self) -> Option<Rect> {
         let lines = self
-            .contours
+            .cut_edges
             .iter()
-            .chain(&self.slits)
-            .chain(self.scores.iter().map(|score| &score.points))
-            .flatten();
+            .flatten()
+            .chain(self.scores.iter().flat_map(|score| &score.points));
         let point_bounds = point_bounds(lines);
         self.engraves
             .iter()
@@ -137,8 +148,9 @@ impl Marks {
             .ok_or(Error::Coordinates)?;
         if let Some(stroke) = path.stroke() {
             let operation = config.stroke_operation(stroke.paint());
-            for subpath in Flatten::new(&data) {
-                self.add_points(subpath.points.len())?;
+            for subpath in Flatten::new(&data, MAX_POINTS - self.point_count) {
+                let subpath = subpath?;
+                self.count_points(subpath.points.len())?;
                 match operation {
                     StrokeOperation::Cut => self.cuts.add(&subpath.points, subpath.closure),
                     StrokeOperation::Score => self.scores.push(subpath),
@@ -152,7 +164,7 @@ impl Marks {
         if config.fill_operation(fill.paint()) != FillOperation::Engrave {
             return Ok(());
         }
-        self.add_points(data.points().len())?;
+        self.count_points(data.points().len())?;
         let rule = match fill.rule() {
             usvg::FillRule::NonZero => FillRule::Winding,
             usvg::FillRule::EvenOdd => FillRule::EvenOdd,
@@ -162,14 +174,18 @@ impl Marks {
     }
 
     /// Counts `points` more points, failing past the most a sheet may have.
-    fn add_points(&mut self, points: usize) -> Result<(), Error> {
+    fn count_points(&mut self, points: usize) -> Result<(), Error> {
         self.point_count += points;
         if self.point_count > MAX_POINTS {
-            return Err(Error::TooComplex {
-                max_points: MAX_POINTS,
-            });
+            return Err(too_many_points());
         }
         Ok(())
+    }
+}
+
+fn too_many_points() -> Error {
+    Error::TooManyPoints {
+        max_points: MAX_POINTS,
     }
 }
 
@@ -189,36 +205,51 @@ fn union(a: &Rect, b: &Rect) -> Rect {
     .expect("the union of two valid rectangles is valid")
 }
 
-/// The subpaths of a path, with curves replaced by chords.
+/// The subpaths of a path, with curves replaced by chords, failing past a number of points.
 struct Flatten<'a> {
     segments: PathSegmentsIter<'a>,
     points: Polyline,
+    /// Points left before failing.
+    remaining: usize,
+    has_failed: bool,
 }
 
 impl<'a> Flatten<'a> {
-    fn new(path: &'a Path) -> Self {
+    fn new(path: &'a Path, max_points: usize) -> Self {
         Self {
             segments: path.segments(),
             points: Vec::new(),
+            remaining: max_points,
+            has_failed: false,
         }
     }
 }
 
 impl Iterator for Flatten<'_> {
-    type Item = Subpath;
+    type Item = Result<Subpath, Error>;
 
-    fn next(&mut self) -> Option<Subpath> {
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.has_failed {
+            return None;
+        }
         loop {
+            if self.points.len() > self.remaining {
+                self.has_failed = true;
+                return Some(Err(too_many_points()));
+            }
             let Some(segment) = self.segments.next() else {
-                return subpath(std::mem::take(&mut self.points), Closure::Open);
+                let points = std::mem::take(&mut self.points);
+                return self.finish(points, Closure::Open);
             };
             let last = self.points.last().copied();
             let done = match (segment, last) {
                 (PathSegment::MoveTo(p), _) => {
-                    subpath(std::mem::replace(&mut self.points, vec![p]), Closure::Open)
+                    let points = std::mem::replace(&mut self.points, vec![p]);
+                    self.finish(points, Closure::Open)
                 }
                 (PathSegment::Close, _) => {
-                    subpath(std::mem::take(&mut self.points), Closure::Closed)
+                    let points = std::mem::take(&mut self.points);
+                    self.finish(points, Closure::Closed)
                 }
                 (PathSegment::LineTo(p), _) => {
                     self.points.push(p);
@@ -243,6 +274,15 @@ impl Iterator for Flatten<'_> {
                 return done;
             }
         }
+    }
+}
+
+impl Flatten<'_> {
+    /// The subpath through `points`, counted against the points left.
+    fn finish(&mut self, points: Polyline, closure: Closure) -> Option<Result<Subpath, Error>> {
+        let subpath = subpath(points, closure)?;
+        self.remaining = self.remaining.saturating_sub(subpath.points.len());
+        Some(Ok(subpath))
     }
 }
 
@@ -353,7 +393,7 @@ mod tests {
             <path d="M75 15 V35" fill="none" stroke="#ff0000" stroke-width="0.1"/>
             <rect x="40" y="25" width="10" height="5" fill="#000000"/>
         "##));
-        assert_eq!(sheet.contours.len(), 2);
+        assert_eq!(sheet.material.len(), 2);
         assert_eq!(sheet.slits.len(), 1);
         assert_eq!(sheet.scores.len(), 1);
         assert_eq!(sheet.engraves.len(), 1);
@@ -366,7 +406,7 @@ mod tests {
             <text x="20" y="25" font-size="5" fill="none" stroke="#0000ff" stroke-width="0.1">LABEL</text>
             <text x="20" y="35" font-size="5" fill="#000000">ENGRAVED</text>
         "##));
-        assert_eq!(sheet.contours.len(), 1);
+        assert_eq!(sheet.material.len(), 1);
         assert!(sheet.scores.is_empty());
         assert!(sheet.engraves.is_empty());
     }
@@ -395,7 +435,7 @@ mod tests {
             <rect x="10" y="10" width="80" height="40" fill="none" stroke="#ff0000" stroke-width="0.1"/>
             <path d="M90 50 V10 H10 V50 Z" fill="none" stroke="#ff0000" stroke-width="0.1"/>
         "##));
-        assert_eq!(sheet.contours.len(), 1);
+        assert_eq!(sheet.material.len(), 1);
     }
 
     #[test]
@@ -407,8 +447,8 @@ mod tests {
             <path d="M10 50 V30 M10 30.05 V10" fill="none" stroke="#00a000" stroke-width="0.1"/>
             <path d="M40 30 H60" fill="none" stroke="#ff0000" stroke-width="0.1"/>
         "##));
-        let [outline] = sheet.contours.as_slice() else {
-            panic!("expected one part, got {}", sheet.contours.len())
+        let [outline] = sheet.material.as_slice() else {
+            panic!("expected one part, got {}", sheet.material.len())
         };
         let bounds = Rect::from_points(outline).unwrap();
         assert!(
@@ -437,7 +477,7 @@ mod tests {
         let sheet = sheet(&svg(&format!(
             r##"{corner}<path d="M90 10.5 V50 H10 V10 H89.5" fill="none" stroke="#00a000" stroke-width="0.1"/>"##
         )));
-        assert_eq!(sheet.contours.len(), 1);
+        assert_eq!(sheet.material.len(), 1);
         assert!(sheet.slits.is_empty());
     }
 
@@ -447,7 +487,7 @@ mod tests {
             <path d="M10 10 L10 10 Z" fill="none" stroke="#ff0000" stroke-width="0.1"/>
             <path d="M20 10 L90 10 Z" fill="none" stroke="#ff0000" stroke-width="0.1"/>
         "##));
-        assert!(sheet.contours.is_empty());
+        assert!(sheet.material.is_empty());
         assert_eq!(sheet.slits.len(), 1);
     }
 
@@ -472,7 +512,7 @@ mod tests {
             <circle cx="50" cy="50" r="40" fill="none" stroke="#ff0000" stroke-width="0.1"/>
         </svg>"##;
         let sheet = sheet(svg);
-        let [circle] = sheet.contours.as_slice() else {
+        let [circle] = sheet.material.as_slice() else {
             panic!("expected one contour")
         };
         assert!(circle.len() > 16);
@@ -496,7 +536,7 @@ mod tests {
         let tree = usvg::Tree::from_str(&svg(&circles), &usvg::Options::default()).unwrap();
         assert!(matches!(
             Sheet::from_tree(&tree, &Config::default()),
-            Err(Error::TooComplex { .. })
+            Err(Error::TooManyPoints { .. })
         ));
     }
 }

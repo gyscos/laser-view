@@ -25,14 +25,17 @@ nothing here is specific to it):
 
 Strokes in any other colour are drawn as cuts, and fills in any other colour as engraves.
 
-The parts are the even-odd interior of the loops the cuts form. Cut ends closer than 0.1 mm
-join, so the loops close whatever way the outlines are written: in one path, as separate segments
-(as many DXF conversions do), with duplicate segments, or with an edge shared by neighbouring
-parts. Cuts that do not enclose anything (living hinges) are drawn as slits.
+The cuts are joined into one graph: ends closer than 0.1 mm meet, and cuts are split where they
+cross or where one ends on another, so outlines can be written in one path, as separate segments
+(as many DXF conversions do), with duplicates, or with edges shared by neighbouring parts. A
+region is material when an odd number of cuts separates it from the outside: a part, a part inside
+a hole of a part, and so on. An edge drawn by two different closed cuts does not count, as in the
+even-odd rule, so a rectangle drawn on the edge of an outline is a notch. Cuts that enclose nothing
+(living hinges) are drawn as slits.
 
-When a score, slit or engrave lies outside every part (calibration and test files, labels on the
-offcut), or nothing is cut out, the sheet is drawn as a plain board around all the marks, with the
-cuts as lines on it.
+When a score, slit or engrave lies entirely outside every part (calibration and test files,
+labels on the offcut), or nothing is cut out, the sheet is drawn as a plain board around all the
+marks, with the cuts as lines on it.
 
 Text and images are left out, as laser software such as the Glowforge's only cuts paths: convert
 text to paths to cut, score or engrave it.
@@ -95,8 +98,8 @@ Walls are drawn at least 3 pixels high, so thin sheets still read as 3D in small
 laser-view --size 2048 part.laser.svg part.png
 ```
 
-`--size` is the length of the larger side of the image, in pixels. Files over 16 MiB, or too
-complex to draw in a few seconds, are refused with an error.
+`--size` is the length of the larger side of the image, in pixels, up to 8192. Files over 16 MiB,
+with more than 200,000 points, or too complex to draw in a few seconds are refused with an error.
 
 ## Installing
 
