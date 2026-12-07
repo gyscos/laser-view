@@ -6,11 +6,11 @@
 //! Branches that enclose nothing are slits.
 //!
 //! The material changes across the edges of loops: the distinct closed cuts, compared by their
-//! edges, and the outer boundary of each connected part of the graph where open cuts draw some of
-//! it, as when an outline is written as separate lines. An edge on an even number of loops does
-//! not change it, as in the even-odd rule: a rectangle drawn on the edge of an outline is a notch.
-//! Other open cuts divide the material into pieces without changing it, like the lines of a
-//! jigsaw puzzle.
+//! edges (open cuts meeting end to end close into one), and around the region open cuts outline
+//! in each connected part: the faces reached from outside across open cuts, as a neighbour or a
+//! tab drawn as lines. An edge on an even number of loops does not change it, as in the even-odd
+//! rule: a rectangle drawn on the edge of an outline is a notch. Other open cuts divide the
+//! material into pieces without changing it, like the lines of a jigsaw puzzle.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -33,7 +33,7 @@ const MAX_GRID_CELLS: f32 = 4096.0;
 /// Fraction of the points left out at each end when sizing the grids, so that a stray mark far
 /// away does not make the cells large.
 const GRID_OUTLIER_FRACTION: f32 = 0.01;
-/// Most grid entries, segment pairs, planar steps along the cuts and point-in-face steps joining
+/// Most grid entries, segment pairs, planar steps along the cuts and point-in-face tests joining
 /// may take: it bounds the time joining takes, far above what real sheets need.
 const MAX_WORK: usize = 20_000_000;
 /// Most vertices, crossings included.
@@ -317,11 +317,8 @@ impl Cuts {
         pieces
     }
 
-    /// The planar edges across which the material changes: those on an odd number of loops.
-    /// The loops are the distinct closed cuts, and the outer boundary of each connected part
-    /// that open cuts draw some of, less the closed cuts that draw the rest of it on their own:
-    /// that region is the material open cuts outline, such as an outline written as lines, a
-    /// neighbour drawn as three lines next to a closed part, or a tab added as lines.
+    /// The planar edges across which the material changes: those on an odd number of loops,
+    /// the distinct closed cuts and the boundary of the region open cuts outline in each part.
     fn flipping_edges(
         &self,
         pieces: &Pieces,
@@ -331,46 +328,27 @@ impl Cuts {
         work: &mut Work,
     ) -> Result<HashSet<Edge>, TooComplex> {
         let drawn = self.drawn_edges(pieces, work)?;
-        let adjacency = faces.adjacency(graph);
-        let mut drawn_by_closed: HashMap<Edge, usize> = HashMap::new();
-        for edge in drawn.closed.iter().flatten() {
-            *drawn_by_closed.entry(*edge).or_default() += 1;
-        }
-        let mut closed_in: HashMap<Component, Vec<&[Edge]>> = HashMap::new();
-        for edges in &drawn.closed {
-            let component = faces.vertex_component[edges[0][0]];
-            closed_in.entry(component).or_default().push(edges);
-        }
-
-        let mut regions: Vec<Vec<Edge>> = Vec::new();
+        let outlining = drawn.outlining_edges();
+        let mut outlined: HashMap<Component, Face> = HashMap::new();
         for &face in outer {
-            let face_loop = &faces.list[face];
-            let closing = face_loop.vertices.first().copied();
-            let walk: Vec<Vertex> = face_loop.vertices.iter().copied().chain(closing).collect();
-            let boundary = loop_edges(walk.windows(2).map(|pair| [pair[0], pair[1]]));
-            if boundary
+            let vertices = &faces.list[face].vertices;
+            let next = vertices.iter().cycle().skip(1);
+            let has_open_boundary = vertices
                 .iter()
-                .all(|edge| drawn_by_closed.contains_key(edge))
-            {
-                continue;
-            }
-            let closed = closed_in.get(&face_loop.component).map(Vec::as_slice);
-            let Some(adjacency) = adjacency.get(&face_loop.component) else {
-                continue;
-            };
-            let region = open_region(
-                face,
-                &boundary,
-                closed.unwrap_or_default(),
-                &drawn,
-                &drawn_by_closed,
-                adjacency,
-                work,
-            )?;
-            if !region.is_empty() {
-                regions.push(region);
+                .zip(next)
+                .any(|(a, b)| outlining.contains(&edge_key(*a, *b)));
+            if has_open_boundary {
+                outlined.insert(faces.list[face].component, face);
             }
         }
+        let adjacency = faces.adjacency(graph, &outlined);
+        let mut regions: Vec<Vec<Edge>> = adjacency
+            .iter()
+            .map(|(component, adjacency)| {
+                open_region(outlined[component], adjacency, &outlining, &drawn)
+            })
+            .filter(|region| !region.is_empty())
+            .collect();
         regions.sort_unstable();
         regions.dedup();
 
@@ -393,6 +371,7 @@ impl Cuts {
         let walks = self.walks();
         let mut drawn = DrawnEdges {
             closed: Vec::with_capacity(walks.closed.len()),
+            closed_edges: HashSet::new(),
             open: HashSet::new(),
         };
         let mut planar = |walk: &[Vertex]| -> Result<Vec<[Vertex; 2]>, TooComplex> {
@@ -417,6 +396,7 @@ impl Cuts {
         }
         drawn.closed.sort_unstable();
         drawn.closed.dedup();
+        drawn.closed_edges = drawn.closed.iter().flatten().copied().collect();
         Ok(drawn)
     }
 }
@@ -425,7 +405,25 @@ impl Cuts {
 struct DrawnEdges {
     /// The edges of each distinct closed cut, sorted, the cuts sorted too.
     closed: Vec<Vec<Edge>>,
+    /// The edges of all the closed cuts.
+    closed_edges: HashSet<Edge>,
     open: HashSet<Edge>,
+}
+
+impl DrawnEdges {
+    /// The edges open cuts go along, less those of closed cuts that open cuts go all the way
+    /// round: those open cuts are copies of the closed ones.
+    fn outlining_edges(&self) -> HashSet<Edge> {
+        let mut outlining = self.open.clone();
+        for edges in &self.closed {
+            if edges.iter().all(|edge| self.open.contains(edge)) {
+                for edge in edges {
+                    outlining.remove(edge);
+                }
+            }
+        }
+        outlining
+    }
 }
 
 /// The edges of a connected part with the faces on their two sides.
@@ -448,35 +446,28 @@ struct EdgeSides {
     sides: [Face; 2],
 }
 
-/// The region within the outer face `outer_face` of a connected part that open cuts outline: the
-/// part's faces less those inside any of its `closed` cuts that draws some of the `boundary` on
-/// its own, where no open cut and no other closed cut goes. Returned as the edges of its loops,
-/// sorted.
+/// The region of a connected part that open cuts outline: the faces reached from its outer face
+/// `outer_face` across `outlining` edges, such as a neighbour or a tab drawn as lines. Closed
+/// cuts stop it, except from outside where open cuts also go along them, as where a closed notch
+/// meets an outline written as lines. Returned as the edges of its loops, sorted.
 fn open_region(
     outer_face: Face,
-    boundary: &[Edge],
-    closed: &[&[Edge]],
-    drawn: &DrawnEdges,
-    drawn_by_closed: &HashMap<Edge, usize>,
     adjacency: &Adjacency,
-    work: &mut Work,
-) -> Result<Vec<Edge>, TooComplex> {
-    let on_boundary: HashSet<Edge> = boundary.iter().copied().collect();
-    let mut taken: HashSet<Face> = HashSet::new();
-    for edges in closed {
-        let draws_boundary_alone = edges.iter().any(|edge| {
-            on_boundary.contains(edge)
-                && !drawn.open.contains(edge)
-                && drawn_by_closed.get(edge) == Some(&1)
-        });
-        if !draws_boundary_alone {
-            continue;
+    outlining: &HashSet<Edge>,
+    drawn: &DrawnEdges,
+) -> Vec<Edge> {
+    let mut reached: HashSet<Face> = HashSet::from([outer_face]);
+    let mut queue = VecDeque::from([outer_face]);
+    while let Some(face) = queue.pop_front() {
+        for across in adjacency.across.get(&face).into_iter().flatten() {
+            let is_open = outlining.contains(&across.edge)
+                && (face == outer_face || !drawn.closed_edges.contains(&across.edge));
+            if is_open && reached.insert(across.face) {
+                queue.push_back(across.face);
+            }
         }
-        work.add(adjacency.edges.len())?;
-        let edges: HashSet<Edge> = edges.iter().copied().collect();
-        taken.extend(faces_inside(&edges, outer_face, adjacency));
     }
-    let in_region = |face: Face| face != outer_face && !taken.contains(&face);
+    let in_region = |face: Face| face != outer_face && reached.contains(&face);
     let mut region: Vec<Edge> = adjacency
         .edges
         .iter()
@@ -484,29 +475,7 @@ fn open_region(
         .map(|sides| sides.edge)
         .collect();
     region.sort_unstable();
-    Ok(region)
-}
-
-/// The faces of a connected part inside the closed cut along `edges`: those an odd number of
-/// its edges away from the outer face.
-fn faces_inside(edges: &HashSet<Edge>, outer_face: Face, adjacency: &Adjacency) -> Vec<Face> {
-    let mut is_inside: HashMap<Face, bool> = HashMap::from([(outer_face, false)]);
-    let mut queue = VecDeque::from([outer_face]);
-    while let Some(face) = queue.pop_front() {
-        let here = is_inside[&face];
-        for across in adjacency.across.get(&face).into_iter().flatten() {
-            if is_inside.contains_key(&across.face) {
-                continue;
-            }
-            is_inside.insert(across.face, here != edges.contains(&across.edge));
-            queue.push_back(across.face);
-        }
-    }
-    is_inside
-        .into_iter()
-        .filter(|(_, is_inside)| *is_inside)
-        .map(|(face, _)| face)
-        .collect()
+    region
 }
 
 impl Cuts {
@@ -1060,7 +1029,7 @@ impl<'a> Graph<'a> {
 
 /// A step from a face to a neighbouring one, across an edge.
 #[derive(Clone, Copy)]
-struct Step {
+struct FaceStep {
     face: Face,
     /// Whether material changes across the edge.
     flips: bool,
@@ -1110,11 +1079,18 @@ impl Faces {
         outer
     }
 
-    /// The edges of each connected part with the faces on their two sides; an edge with the same
-    /// face on both sides is left out.
-    fn adjacency(&self, graph: &Graph) -> HashMap<Component, Adjacency> {
+    /// The edges of each of the `wanted` connected parts with the faces on their two sides; an
+    /// edge with the same face on both sides is left out.
+    fn adjacency<T>(
+        &self,
+        graph: &Graph,
+        wanted: &HashMap<Component, T>,
+    ) -> HashMap<Component, Adjacency> {
         let mut by_component: HashMap<Component, Adjacency> = HashMap::new();
         for (vertex, list) in graph.neighbours.iter().enumerate() {
+            if !wanted.contains_key(&self.vertex_component[vertex]) {
+                continue;
+            }
             for &other in list {
                 if other < vertex {
                     continue;
@@ -1189,12 +1165,12 @@ impl Faces {
         outer: &[Face],
         flips: &HashSet<Edge>,
     ) -> Vec<bool> {
-        let mut steps: Vec<Vec<Step>> = vec![Vec::new(); self.list.len()];
+        let mut steps: Vec<Vec<FaceStep>> = vec![Vec::new(); self.list.len()];
         for (vertex, list) in graph.neighbours.iter().enumerate() {
             for &other in list {
                 let [left, right] = self.sides(vertex, other);
                 if left != right {
-                    steps[left].push(Step {
+                    steps[left].push(FaceStep {
                         face: right,
                         flips: flips.contains(&edge_key(vertex, other)),
                     });
@@ -1728,6 +1704,43 @@ mod tests {
         assert!(
             (total_area_mm2(&cuts.join().unwrap()) - (900.0 - 50.0 + 50.0 + 900.0)).abs() < 0.5
         );
+    }
+
+    #[test]
+    fn closed_parts_inside_a_group_with_a_tab_as_lines_stay() {
+        let mut cuts = Cuts::default();
+        for row in 0..3 {
+            for column in 0..3 {
+                cuts.add(
+                    &square(20.0 * column as f32, 20.0 * row as f32, 20.0),
+                    Closure::Closed,
+                );
+            }
+        }
+        cuts.add(
+            &[mm(25.0, 0.0), mm(25.0, -5.0), mm(35.0, -5.0), mm(35.0, 0.0)],
+            Closure::Open,
+        );
+        assert!((total_area_mm2(&cuts.join().unwrap()) - (3600.0 + 50.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn an_outline_also_drawn_as_lines_keeps_its_tab() {
+        let mut cuts = Cuts::default();
+        cuts.add(&square(0.0, 0.0, 30.0), Closure::Closed);
+        cuts.add(
+            &[mm(0.0, 0.0), mm(30.0, 0.0), mm(30.0, 30.0)],
+            Closure::Open,
+        );
+        cuts.add(
+            &[mm(30.0, 30.0), mm(0.0, 30.0), mm(0.0, 0.0)],
+            Closure::Open,
+        );
+        cuts.add(
+            &[mm(10.0, 0.0), mm(10.0, -5.0), mm(20.0, -5.0), mm(20.0, 0.0)],
+            Closure::Open,
+        );
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 950.0).abs() < 0.5);
     }
 
     #[test]

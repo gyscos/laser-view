@@ -163,7 +163,7 @@ impl Marks {
                 match operation {
                     StrokeOperation::Cut => self.cuts.add(&subpath.points, subpath.closure),
                     StrokeOperation::Score => self.scores.push(subpath),
-                    StrokeOperation::Ignore => {}
+                    StrokeOperation::Ignore => unreachable!("ignored strokes are skipped above"),
                 }
             }
         }

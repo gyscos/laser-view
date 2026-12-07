@@ -31,12 +31,13 @@ cross or where one ends on another, so outlines can be written in one path, as s
 
 Material changes across closed cuts, each counted once however often it is drawn. Open cuts that
 meet end to end, two at a time, count as one closed cut, so a hole written as separate lines stays
-a hole. Material also changes across the outer boundary of each group of connected cuts that open
-cuts draw part of (an outline written as lines, a neighbour drawn as three lines beside a closed
-part, a tab added as lines). An edge on two of these does not change it, as in the even-odd rule:
-a rectangle drawn on the edge of an outline is a notch, and two overlapping closed shapes leave a
-hole where they overlap. Other open cuts divide the material into pieces without changing it, like
-the lines of a jigsaw puzzle; those that enclose nothing (living hinges) are slits.
+a hole. Material also changes around what open cuts outline: the regions reached from outside
+across open cuts, such as an outline written as lines, a neighbour drawn as three lines beside a
+closed part, or a tab added as lines. An edge on two of these does not change it, as in the
+even-odd rule: a rectangle drawn on the edge of an outline is a notch, and two overlapping closed
+shapes leave a hole where they overlap. Other open cuts divide the material into pieces without
+changing it, like the lines of a jigsaw puzzle; those that enclose nothing (living hinges) are
+slits.
 
 When a score, slit or engrave lies entirely outside every part (calibration and test files,
 labels on the offcut), or nothing is cut out, the sheet is drawn as a plain board around all the
