@@ -140,14 +140,23 @@ impl Marks {
         if !path.is_visible() {
             return Ok(());
         }
+        let stroke_operation = path
+            .stroke()
+            .map(|stroke| config.stroke_operation(stroke.paint()))
+            .filter(|operation| *operation != StrokeOperation::Ignore);
+        let engraved_fill = path
+            .fill()
+            .filter(|fill| config.fill_operation(fill.paint()) == FillOperation::Engrave);
+        if stroke_operation.is_none() && engraved_fill.is_none() {
+            return Ok(());
+        }
         let data = path
             .data()
             .clone()
             .transform(path.abs_transform())
             .filter(|data| is_in_range(data.bounds()))
             .ok_or(Error::Coordinates)?;
-        if let Some(stroke) = path.stroke() {
-            let operation = config.stroke_operation(stroke.paint());
+        if let Some(operation) = stroke_operation {
             for subpath in Flatten::new(&data, MAX_POINTS - self.point_count) {
                 let subpath = subpath?;
                 self.count_points(subpath.points.len())?;
@@ -158,12 +167,9 @@ impl Marks {
                 }
             }
         }
-        let Some(fill) = path.fill() else {
+        let Some(fill) = engraved_fill else {
             return Ok(());
         };
-        if config.fill_operation(fill.paint()) != FillOperation::Engrave {
-            return Ok(());
-        }
         self.count_points(data.points().len())?;
         let rule = match fill.rule() {
             usvg::FillRule::NonZero => FillRule::Winding,
