@@ -36,49 +36,84 @@ const MAX_FILE_BYTES: u64 = 16 << 20;
     version,
     about,
     after_help = "Colours are written \"#rrggbb\" or \"#rgb\". The data-laser-*-colour attributes \
-                  of a file's root <svg> take precedence over the colour options.",
-    args_conflicts_with_subcommands = true,
-    subcommand_negates_reqs = true
+                  of a file's root <svg> take precedence over the colour options.\n\n\
+                  After --install, delete ~/.cache/thumbnails to redraw the thumbnails already \
+                  made.",
+    group(clap::ArgGroup::new("action").args(["install", "uninstall"]))
 )]
 struct Args {
-    #[command(subcommand)]
-    command: Option<Subcommand>,
     /// Length of the larger side of the image, in pixels.
-    #[arg(short, long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..=MAX_SIZE_PX))]
+    #[arg(short, long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..=MAX_SIZE_PX), conflicts_with = "thumbnailer")]
     size: u32,
     /// Configuration file mapping colours to laser operations. Defaults to
-    /// `$XDG_CONFIG_HOME/laser-view/config.toml`, then the built-in colour standard.
-    #[arg(short, long)]
+    /// `$XDG_CONFIG_HOME/laser-view/config.toml`, then the built-in colour standard. With
+    /// --install, the one of the thumbnails: GNOME Files only sees one under /usr, such as
+    /// /usr/local/etc/laser-view/config.toml.
+    #[arg(short, long, conflicts_with = "uninstall")]
     config: Option<PathBuf>,
     /// Print the default configuration, a template for a configuration file, and exit.
     #[arg(long, exclusive = true)]
     print_default_config: bool,
     /// SVG file to render.
-    #[arg(required_unless_present = "print_default_config")]
+    #[arg(
+        required_unless_present_any = ["print_default_config", "install", "uninstall"],
+        conflicts_with = "thumbnailer"
+    )]
     input: Option<PathBuf>,
     /// PNG file to write.
-    #[arg(required_unless_present = "print_default_config")]
+    #[arg(
+        required_unless_present_any = ["print_default_config", "install", "uninstall"],
+        conflicts_with = "thumbnailer"
+    )]
     output: Option<PathBuf>,
+    #[command(flatten)]
+    thumbnailer: ThumbnailerArgs,
     #[command(flatten)]
     palette: PaletteArgs,
 }
 
-#[derive(clap::Subcommand)]
-enum Subcommand {
-    /// Install the thumbnailer, so that file managers show laser SVGs in 3D: the
-    /// image/x-laser-svg type of `*.laser.svg` files and a `.thumbnailer` entry running this
-    /// binary with the given options.
-    Install(InstallArgs),
-    /// Remove what `install` installed.
-    Uninstall(ScopeArgs),
+/// What laser-view is asked to do.
+enum Action<'a> {
+    PrintDefaultConfig,
+    Install,
+    Uninstall,
+    Render { input: &'a Path, output: &'a Path },
+}
+
+impl Args {
+    fn action(&self) -> Action<'_> {
+        if self.print_default_config {
+            return Action::PrintDefaultConfig;
+        }
+        if self.thumbnailer.install {
+            return Action::Install;
+        }
+        if self.thumbnailer.uninstall {
+            return Action::Uninstall;
+        }
+        let (Some(input), Some(output)) = (&self.input, &self.output) else {
+            unreachable!("clap requires the input and output without another action");
+        };
+        Action::Render { input, output }
+    }
 }
 
 #[derive(clap::Args)]
-struct ScopeArgs {
-    /// For all users, under /usr/local, with a copy of this binary: needed by GNOME Files, whose
-    /// thumbnailer sandbox only sees /usr. Runs as root, through sudo if needed. Without it, for
-    /// the current user, in $XDG_DATA_HOME (~/.local/share).
-    #[arg(long)]
+#[group(id = "thumbnailer", multiple = true)]
+#[command(next_help_heading = "Thumbnailer")]
+struct ThumbnailerArgs {
+    /// Install the thumbnailer, so that file managers show laser SVGs in 3D: the
+    /// image/x-laser-svg type of `*.laser.svg` files, and a `.thumbnailer` entry running this
+    /// binary with the --config and colour options given.
+    #[arg(long, conflicts_with = "uninstall")]
+    install: bool,
+    /// Remove what --install installed.
+    #[arg(long, conflicts_with = "palette")]
+    uninstall: bool,
+    /// With --install or --uninstall: for all users, under /usr/local, with a copy of this binary,
+    /// needed by GNOME Files, whose thumbnailer sandbox only sees /usr. Runs as root, through sudo
+    /// if needed. Without it, for the current user, in $XDG_DATA_HOME (~/.local/share).
+    #[arg(long, requires = "action")]
     system: bool,
     /// Program running laser-view as root for --system. Defaults to the first of sudo, doas and
     /// run0 found.
@@ -89,7 +124,7 @@ struct ScopeArgs {
     elevated: bool,
 }
 
-impl ScopeArgs {
+impl ThumbnailerArgs {
     fn scope(&self) -> Scope {
         if self.system {
             Scope::System
@@ -100,19 +135,7 @@ impl ScopeArgs {
 }
 
 #[derive(clap::Args)]
-#[command(after_help = "Delete ~/.cache/thumbnails to redraw the thumbnails already made.")]
-struct InstallArgs {
-    #[command(flatten)]
-    scope: ScopeArgs,
-    /// Configuration file the thumbnails map colours to laser operations with. GNOME Files only
-    /// sees one under /usr, such as /usr/local/etc/laser-view/config.toml.
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-    #[command(flatten)]
-    palette: PaletteArgs,
-}
-
-#[derive(clap::Args)]
+#[group(id = "palette", multiple = true)]
 #[command(next_help_heading = "Colours")]
 struct PaletteArgs {
     /// Colour of the sheet.
@@ -162,10 +185,16 @@ impl PaletteArgs {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let result = match &args.command {
-        Some(Subcommand::Install(install)) => run_install(install),
-        Some(Subcommand::Uninstall(scope)) => run_uninstall(scope),
-        None => run(&args).map(|()| ExitCode::SUCCESS),
+    let result = match args.action() {
+        Action::PrintDefaultConfig => {
+            print!("{}", config::DEFAULT_TOML);
+            Ok(ExitCode::SUCCESS)
+        }
+        Action::Install => run_install(&args),
+        Action::Uninstall => run_uninstall(&args.thumbnailer),
+        Action::Render { input, output } => {
+            render_file(&args, input, output).map(|()| ExitCode::SUCCESS)
+        }
     };
     result.unwrap_or_else(|error| {
         eprintln!("laser-view: {error}");
@@ -173,8 +202,8 @@ fn main() -> ExitCode {
     })
 }
 
-fn run_install(args: &InstallArgs) -> Result<ExitCode, Box<dyn Error>> {
-    let scope = args.scope.scope();
+fn run_install(args: &Args) -> Result<ExitCode, Box<dyn Error>> {
+    let scope = args.thumbnailer.scope();
     let options = thumbnail_options(args)?;
     if let (Scope::System, Some(config)) = (scope, &options.config) {
         install::check_shared(config)?;
@@ -184,18 +213,18 @@ fn run_install(args: &InstallArgs) -> Result<ExitCode, Box<dyn Error>> {
         install::check_unpackaged()?;
         if let Some(user_thumbnailer) = install::user_thumbnailer() {
             eprintln!(
-                "laser-view: {} takes precedence for you: remove it with `laser-view uninstall` \
+                "laser-view: {} takes precedence for you: remove it with `laser-view --uninstall` \
                  to use the system thumbnailer",
                 user_thumbnailer.display()
             );
         }
-        let arguments = ["install", "--system"]
+        let arguments = ["--install", "--system"]
             .into_iter()
             .map(String::from)
             .chain(options.arguments)
             .map(OsString::from)
             .collect();
-        return rerun_as_root(&args.scope, &exe, arguments);
+        return rerun_as_root(&args.thumbnailer, &exe, arguments);
     }
     let installed = install::install(scope, &exe, &options.arguments)?;
     for file in &installed.files {
@@ -210,7 +239,7 @@ fn run_install(args: &InstallArgs) -> Result<ExitCode, Box<dyn Error>> {
 fn warn_about_installation(installed: &install::Installed, scope: Scope, config: Option<&Path>) {
     if installed.copy == Some(install::BinaryCopy::Unchanged) {
         eprintln!(
-            "laser-view: {} is the binary running, kept as it is: to upgrade it, run `install \
+            "laser-view: {} is the binary running, kept as it is: to upgrade it, run `--install \
              --system` with the new binary, such as ~/.cargo/bin/laser-view",
             installed.binary.display()
         );
@@ -223,8 +252,8 @@ fn warn_about_installation(installed: &install::Installed, scope: Scope, config:
         );
         if scope == Scope::User {
             eprintln!(
-                "laser-view: for GNOME Files, run `laser-view uninstall`, then \
-                 `laser-view install --system`"
+                "laser-view: for GNOME Files, run `laser-view --uninstall`, then \
+                 `laser-view --install --system`"
             );
         }
     }
@@ -239,18 +268,18 @@ fn warn_about_installation(installed: &install::Installed, scope: Scope, config:
     }
 }
 
-fn run_uninstall(args: &ScopeArgs) -> Result<ExitCode, Box<dyn Error>> {
+fn run_uninstall(args: &ThumbnailerArgs) -> Result<ExitCode, Box<dyn Error>> {
     let exe = std::env::current_exe()?;
     let scope = args.scope();
     if scope == Scope::System && !install::is_root() {
         if let Some(user_thumbnailer) = install::user_thumbnailer() {
             eprintln!(
                 "laser-view: {} stays: if it runs the system binary, remove it too with \
-                 `laser-view uninstall`",
+                 `laser-view --uninstall`",
                 user_thumbnailer.display()
             );
         }
-        let arguments = ["uninstall", "--system"].map(OsString::from).to_vec();
+        let arguments = ["--uninstall", "--system"].map(OsString::from).to_vec();
         return rerun_as_root(args, &exe, arguments);
     }
     let removed = install::uninstall(scope, &exe)?;
@@ -266,7 +295,7 @@ fn run_uninstall(args: &ScopeArgs) -> Result<ExitCode, Box<dyn Error>> {
 
 /// Runs `exe` with `arguments` as root.
 fn rerun_as_root(
-    args: &ScopeArgs,
+    args: &ThumbnailerArgs,
     exe: &Path,
     arguments: Vec<OsString>,
 ) -> Result<ExitCode, Box<dyn Error>> {
@@ -288,7 +317,7 @@ struct ThumbnailOptions {
 }
 
 /// The options of the installed thumbnailer, after checking that the configuration file is valid.
-fn thumbnail_options(args: &InstallArgs) -> Result<ThumbnailOptions, Box<dyn Error>> {
+fn thumbnail_options(args: &Args) -> Result<ThumbnailOptions, Box<dyn Error>> {
     let mut arguments = Vec::new();
     let config = match &args.config {
         Some(config) => {
@@ -309,24 +338,18 @@ fn thumbnail_options(args: &InstallArgs) -> Result<ThumbnailOptions, Box<dyn Err
     Ok(ThumbnailOptions { config, arguments })
 }
 
-fn run(args: &Args) -> Result<(), Box<dyn Error>> {
-    if args.print_default_config {
-        print!("{}", config::DEFAULT_TOML);
-        return Ok(());
-    }
-    let (Some(input), Some(output)) = (&args.input, &args.output) else {
-        unreachable!("clap requires the input and output without --print-default-config");
-    };
+/// Renders the SVG file at `input` into the PNG file at `output`.
+fn render_file(args: &Args, input: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
     let config = Config::load(args.config.as_deref())?;
     let pixmap =
         draw_file(input, &config, args.palette.palette(), args.size).map_err(|source| {
             FileError {
-                path: input.clone(),
+                path: input.to_path_buf(),
                 source,
             }
         })?;
     pixmap.save_png(output).map_err(|source| FileError {
-        path: output.clone(),
+        path: output.to_path_buf(),
         source: source.into(),
     })?;
     Ok(())
@@ -431,42 +454,47 @@ mod tests {
         assert!(Args::try_parse_from(["laser-view", "--score-colour=red", "a", "b"]).is_err());
     }
 
-    #[test]
-    fn thumbnail_options_give_the_changed_colours() {
-        let args = Args::try_parse_from([
-            "laser-view",
-            "install",
-            "--edge-colour=#123",
-            "--material-colour",
-            &Palette::WOOD.material.to_string(),
-        ])
-        .unwrap();
-        let Some(Subcommand::Install(install)) = args.command else {
-            panic!("not an install");
-        };
-        let options: Vec<String> = install.palette.options().collect();
-        assert_eq!(options, ["--edge-colour=#112233"]);
-        let mut render = vec!["laser-view".to_string()];
-        render.extend(options);
-        render.extend(["in.svg".to_string(), "out.png".to_string()]);
-        let parsed = Args::try_parse_from(render).unwrap();
-        assert_eq!(parsed.palette.palette(), install.palette.palette());
+    fn parse(arguments: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(std::iter::once("laser-view").chain(arguments.iter().copied()))
     }
 
     #[test]
-    fn subcommands_exclude_rendering() {
-        assert!(
-            Args::try_parse_from(["laser-view", "install", "--system", "--sudo", "doas"]).is_ok()
-        );
-        assert!(Args::try_parse_from(["laser-view", "install", "--sudo", "doas"]).is_err());
-        assert!(Args::try_parse_from(["laser-view", "--size", "9", "install"]).is_err());
-        assert!(Args::try_parse_from(["laser-view", "uninstall", "--system"]).is_ok());
+    fn thumbnail_options_give_the_changed_colours() {
+        let default_material = Palette::WOOD.material.to_string();
+        let args = parse(&[
+            "--install",
+            "--edge-colour=#123",
+            "--material-colour",
+            &default_material,
+        ])
+        .unwrap();
+        assert!(matches!(args.action(), Action::Install));
+        let options: Vec<String> = args.palette.options().collect();
+        assert_eq!(options, ["--edge-colour=#112233"]);
+        let mut render: Vec<&str> = options.iter().map(String::as_str).collect();
+        render.extend(["in.svg", "out.png"]);
+        let parsed = parse(&render).unwrap();
+        assert_eq!(parsed.palette.palette(), args.palette.palette());
+    }
+
+    #[test]
+    fn installing_excludes_rendering() {
+        assert!(parse(&["--install", "--system", "--sudo", "doas"]).is_ok());
+        assert!(parse(&["--install", "--config", "c.toml"]).is_ok());
+        assert!(parse(&["--uninstall", "--system"]).is_ok());
+        assert!(parse(&["--install", "--sudo", "doas"]).is_err());
+        assert!(parse(&["--system"]).is_err());
+        assert!(parse(&["--install", "--uninstall"]).is_err());
+        assert!(parse(&["--install", "in.svg", "out.png"]).is_err());
+        assert!(parse(&["--install", "--size", "9"]).is_err());
+        assert!(parse(&["--uninstall", "--edge-colour=#123"]).is_err());
+        assert!(parse(&["--uninstall", "--config", "c.toml"]).is_err());
+        assert!(matches!(
+            parse(&["install", "out.png"]).unwrap().action(),
+            Action::Render { .. }
+        ));
         let elevated = format!("--{}", install::ELEVATED_FLAG);
-        let elevated = ["laser-view", "install", "--system", &elevated];
-        let Some(Subcommand::Install(install)) = Args::try_parse_from(elevated).unwrap().command
-        else {
-            panic!("not an install");
-        };
-        assert!(install.scope.elevated);
+        let args = parse(&["--install", "--system", &elevated]).unwrap();
+        assert!(args.thumbnailer.elevated);
     }
 }

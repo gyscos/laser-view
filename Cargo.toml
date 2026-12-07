@@ -1,6 +1,6 @@
 [package]
 name = "laser-view"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "Previews and thumbnails of laser cutting SVGs: a 3D view of the cut parts with their engraves and scores"
 license = "MIT"

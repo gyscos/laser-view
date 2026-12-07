@@ -160,11 +160,11 @@ impl fmt::Display for Error {
             Self::Packaged => write!(
                 f,
                 "{PACKAGED_BINARY} is installed by a package: use it, and \
-                 `{PACKAGED_BINARY} install` to set its thumbnail options"
+                 `{PACKAGED_BINARY} --install` to set its thumbnail options"
             ),
             Self::SystemBinary { system } => write!(
                 f,
-                "{} is installed: run `{} install` instead, so that sandboxed file managers \
+                "{} is installed: run `{} --install` instead, so that sandboxed file managers \
                  (GNOME Files) can run the binary of your thumbnailer",
                 system.display(),
                 system.display()
@@ -267,7 +267,7 @@ fn set_system_umask() {
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(SYSTEM_UMASK));
 }
 
-/// Removes what [`install`] wrote for `scope`. The MIME database then needs an update.
+/// Removes what [`install()`] wrote for `scope`. The MIME database then needs an update.
 pub fn uninstall(scope: Scope, exe: &Path) -> Result<Removed, Error> {
     match scope {
         Scope::User => check_not_root()?,
