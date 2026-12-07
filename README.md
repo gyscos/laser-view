@@ -121,30 +121,28 @@ A value that is not a colour, or a `data-laser-` attribute that is none of these
 
 ## Customizing the thumbnails
 
-File managers run the command of the `.thumbnailer` file, so options go on its `Exec` line, as
-with other thumbnailers. Copy the installed one into your own data directory, where it takes
-precedence and survives upgrades:
+File managers run the command of a `.thumbnailer` file, so thumbnail options go on its `Exec`
+line. `laser-view install` writes one for the current user in `~/.local/share/thumbnailers`, which
+takes precedence over the system one and survives upgrades, with the colour options and
+configuration file it is given:
 
 ```sh
-mkdir -p ~/.local/share/thumbnailers
-cp /usr/share/thumbnailers/laser-view.thumbnailer ~/.local/share/thumbnailers/
+laser-view install --material-colour '#222226' --edge-colour '#4a4a52' \
+  --config /usr/local/etc/laser-view/config.toml
 ```
 
-then add the options. Quote each one, as the desktop entry format asks for values holding `#`;
-unquoted, a colour given as a separate word (`--material-colour #222226`) starts a comment that
-drops the rest of the line:
+Run it again to change them; `laser-view uninstall` goes back to the system thumbnailer.
+`laser-view install --system` takes the same options, for all users.
 
-```ini
-[Thumbnailer Entry]
-TryExec=laser-view
-Exec=timeout 30 laser-view "--material-colour=#222226" "--edge-colour=#4a4a52" --size %s %i %o
-MimeType=image/x-laser-svg;
-```
+GNOME runs thumbnailers in a sandbox that only shows them `/usr`, so the entry must run a binary
+under `/usr`: once a system binary is installed, run that one (`/usr/local/bin/laser-view install
+...`) rather than a copy in `~/.cargo/bin`, which `install` refuses. The sandbox also hides
+`~/.config/laser-view/config.toml`: for GNOME Files, put the configuration file under `/usr`, such
+as `/usr/local/etc/laser-view/config.toml`, and give it to `install` with `--config`.
 
-GNOME runs thumbnailers in a sandbox that only shows them `/usr`, so it ignores
-`~/.config/laser-view/config.toml`. To change which colours mean which operation in GNOME Files,
-put the configuration file under `/usr`, such as `/usr/local/etc/laser-view/config.toml`, and
-name it on the `Exec` line: `"--config=/usr/local/etc/laser-view/config.toml"`.
+When editing a `.thumbnailer` file by hand, quote each option holding `#`, as the desktop entry
+format asks: unquoted, a colour given as a separate word (`--material-colour #222226`) starts a
+comment that drops the rest of the line.
 
 Thumbnails are cached: delete them from `~/.cache/thumbnails` to see the new ones.
 
@@ -176,6 +174,25 @@ about 260 m from the origin, have cuts crossing into more than 300,000 vertices,
 more than a few seconds to join or draw.
 
 ## Installing
+
+```sh
+cargo install --git https://github.com/gyscos/laser-view
+laser-view install --system
+```
+
+`install --system` copies the binary to `/usr/local/bin` and installs the `image/x-laser-svg` type
+and the thumbnailer under `/usr/local/share`. It runs as root: if needed, through the first of
+`sudo`, `doas` and `run0` it finds (or the command given with `--sudo`), printing the command
+first. GNOME Files needs it, as its thumbnailer sandbox only sees `/usr`. Other file managers
+(Nemo, Caja, Thunar) also work with `laser-view install`, for the current user, without root.
+
+`cargo install` does not update the copy in `/usr/local/bin`: after upgrading, run
+`~/.cargo/bin/laser-view install --system` again (the new binary, whatever comes first on the
+`PATH`). `laser-view uninstall --system` removes it all, and is
+needed before installing a distribution package, which the copy would shadow. Where a package
+installs `/usr/bin/laser-view`, `install --system` refuses to shadow it.
+
+Packages install the same files under `/usr`:
 
 ```sh
 cargo build --release
