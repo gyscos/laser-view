@@ -27,6 +27,9 @@ const MIN_SEGMENT_CELLS: f32 = 256.0;
 const MAX_SEGMENT_CELLS: f32 = 4096.0;
 /// Cells along a side of the grid that finds the face holding each connected part.
 const FACE_CELLS: f32 = 256.0;
+/// Most cells along a side of any grid over the whole drawing, which bounds the cells a segment
+/// or face spans.
+const MAX_GRID_CELLS: f32 = 4096.0;
 /// Fraction of the points left out at each end when sizing the grids, so that a stray mark far
 /// away does not make the cells large.
 const GRID_OUTLIER_FRACTION: f32 = 0.01;
@@ -47,9 +50,25 @@ type Edge = [Vertex; 2];
 /// Cell of a grid, as integer coordinates.
 type Cell = [i64; 2];
 
-/// Joining the cuts would take too long.
+/// Why joining the cuts was given up.
 #[derive(Debug)]
-pub struct TooComplex;
+pub enum TooComplex {
+    /// It would take too long.
+    Work,
+    /// The cuts cross in too many places.
+    Vertices { max_vertices: usize },
+}
+
+impl std::fmt::Display for TooComplex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Work => write!(f, "the cuts are too complex to join"),
+            Self::Vertices { max_vertices } => {
+                write!(f, "the cuts cross into more than {max_vertices} vertices")
+            }
+        }
+    }
+}
 
 /// Cut lines as a graph of straight segments.
 #[derive(Default)]
@@ -170,9 +189,8 @@ impl Cuts {
         let mut index: HashMap<Cell, Vec<usize>> = HashMap::new();
         for (segment, ends) in self.segments.iter().enumerate() {
             let [start, end] = ends.map(|vertex| self.points[vertex]);
-            let covered = cells_along(start, end, grid);
-            work.add(covered.len())?;
-            for cell in covered {
+            work.add(cell_count_along(start, end, grid))?;
+            for cell in cells_along(start, end, grid) {
                 index.entry(cell).or_default().push(segment);
             }
         }
@@ -197,7 +215,9 @@ impl Cuts {
                     self.split_at_crossing(first, second, cell, grid, splits);
                 }
                 if self.points.len() > MAX_VERTICES {
-                    return Err(TooComplex);
+                    return Err(TooComplex::Vertices {
+                        max_vertices: MAX_VERTICES,
+                    });
                 }
             }
         }
@@ -296,37 +316,66 @@ impl Cuts {
     }
 
     /// The planar edges across which the material changes: those on an odd number of loops.
+    /// The loops are the distinct closed cuts, and the outer boundary of each connected part
+    /// that open cuts draw some of, less the closed cuts that draw the rest of it on their own:
+    /// that region is the material open cuts outline, such as an outline written as lines, a
+    /// neighbour drawn as three lines next to a closed part, or a tab added as lines.
     fn flipping_edges(&self, pieces: &Pieces, faces: &Faces, outer: &[Face]) -> HashSet<Edge> {
-        let mut closed_edges: HashSet<Edge> = HashSet::new();
-        let mut loops: HashSet<Vec<Edge>> = HashSet::new();
-        for drawn in &self.drawn {
-            if drawn.closure == Closure::Open {
-                continue;
-            }
-            let closing = drawn.path.first().copied();
-            let walk = drawn
-                .path
-                .iter()
-                .copied()
-                .chain(closing)
-                .collect::<Vec<Vertex>>();
-            let steps = walk
-                .windows(2)
+        let mut open_edges: HashSet<Edge> = HashSet::new();
+        let mut closed: Vec<Vec<Edge>> = Vec::new();
+        let walks = self.walks();
+        let planar = |walk: &Vec<Vertex>| {
+            walk.windows(2)
                 .filter(|pair| pair[0] != pair[1])
-                .flat_map(|pair| planar_steps(pieces, pair[0], pair[1]));
-            let edges = loop_edges(steps);
-            closed_edges.extend(&edges);
-            loops.insert(edges);
+                .flat_map(|pair| planar_steps(pieces, pair[0], pair[1]))
+                .collect::<Vec<[Vertex; 2]>>()
+        };
+        for walk in &walks.closed {
+            closed.push(loop_edges(planar(walk)));
         }
+        for walk in &walks.open {
+            open_edges.extend(planar(walk).into_iter().map(|[a, b]| edge_key(a, b)));
+        }
+        closed.sort_unstable();
+        closed.dedup();
+        closed.retain(|edges| !edges.is_empty());
+        let closed_edges: HashSet<Edge> = closed.iter().flatten().copied().collect();
+        let mut closed_in: HashMap<usize, Vec<&Vec<Edge>>> = HashMap::new();
+        for edges in &closed {
+            let component = faces.vertex_component[edges[0][0]];
+            closed_in.entry(component).or_default().push(edges);
+        }
+
+        let mut loops: HashSet<Vec<Edge>> = closed.iter().cloned().collect();
         for &face in outer {
-            let walk = &faces.list[face].vertices;
-            let closing = walk.first().copied();
-            let steps: Vec<Vertex> = walk.iter().copied().chain(closing).collect();
-            let edges = loop_edges(steps.windows(2).map(|pair| [pair[0], pair[1]]));
-            if edges.iter().all(|edge| closed_edges.contains(edge)) {
+            let face_loop = &faces.list[face];
+            let closing = face_loop.vertices.first().copied();
+            let walk: Vec<Vertex> = face_loop.vertices.iter().copied().chain(closing).collect();
+            let boundary = loop_edges(walk.windows(2).map(|pair| [pair[0], pair[1]]));
+            if boundary.iter().all(|edge| closed_edges.contains(edge)) {
                 continue;
             }
-            loops.insert(edges);
+            let on_boundary: HashSet<Edge> = boundary.iter().copied().collect();
+            let mut region: HashSet<Edge> = on_boundary.clone();
+            let inside = closed_in.get(&face_loop.component).into_iter().flatten();
+            for edges in inside {
+                let draws_boundary_alone = edges
+                    .iter()
+                    .any(|edge| on_boundary.contains(edge) && !open_edges.contains(edge));
+                if draws_boundary_alone {
+                    for edge in edges.iter() {
+                        if !region.remove(edge) {
+                            region.insert(*edge);
+                        }
+                    }
+                }
+            }
+            if region.is_empty() {
+                continue;
+            }
+            let mut region: Vec<Edge> = region.into_iter().collect();
+            region.sort_unstable();
+            loops.insert(region);
         }
         let mut count: HashMap<Edge, usize> = HashMap::new();
         for edge in loops.iter().flatten() {
@@ -337,6 +386,124 @@ impl Cuts {
             .filter(|(_, count)| count % 2 == 1)
             .map(|(edge, _)| edge)
             .collect()
+    }
+}
+
+impl Cuts {
+    /// The cuts as walks along their vertices. Open cuts that meet end to end, where no other
+    /// open cut ends, are chained, and a chain that comes back to its start is a closed walk: a
+    /// hole written as separate lines is closed even where a slit or divider touches it.
+    fn walks(&self) -> Walks {
+        let mut walks = Walks {
+            closed: Vec::new(),
+            open: Vec::new(),
+        };
+        let mut open: Vec<&Vec<Vertex>> = Vec::new();
+        for drawn in &self.drawn {
+            let first = drawn.path.first().copied();
+            match drawn.closure {
+                Closure::Closed => walks
+                    .closed
+                    .push(drawn.path.iter().copied().chain(first).collect()),
+                Closure::Open if drawn.path.len() < 2 => {}
+                Closure::Open => open.push(&drawn.path),
+            }
+        }
+        let mut ends: HashMap<Vertex, Vec<PathEnd>> = HashMap::new();
+        for (path, vertices) in open.iter().enumerate() {
+            let sides = [
+                (vertices[0], Side::Start),
+                (vertices[vertices.len() - 1], Side::Finish),
+            ];
+            for (vertex, side) in sides {
+                ends.entry(vertex).or_default().push(PathEnd { path, side });
+            }
+        }
+        let mut is_chained = vec![false; open.len()];
+        for start in 0..open.len() {
+            if is_chained[start] {
+                continue;
+            }
+            is_chained[start] = true;
+            let mut chain = open[start].clone();
+            let mut members = vec![start];
+            let mut arrived = PathEnd {
+                path: start,
+                side: Side::Finish,
+            };
+            let mut is_closed = false;
+            while let Some(next) = continuation(&ends, chain[chain.len() - 1], arrived) {
+                if next.path == start {
+                    is_closed = next.side == Side::Start;
+                    break;
+                }
+                if is_chained[next.path] {
+                    break;
+                }
+                is_chained[next.path] = true;
+                members.push(next.path);
+                let mut vertices = open[next.path].clone();
+                if next.side == Side::Finish {
+                    vertices.reverse();
+                }
+                chain.extend(vertices.into_iter().skip(1));
+                arrived = PathEnd {
+                    path: next.path,
+                    side: next.side.other(),
+                };
+            }
+            if is_closed {
+                walks.closed.push(chain);
+                continue;
+            }
+            // A chain that does not close is kept as its separate cuts.
+            walks
+                .open
+                .extend(members.iter().map(|&path| open[path].clone()));
+        }
+        walks
+    }
+}
+
+/// The cuts as walks along vertices, a closed walk ending where it starts.
+struct Walks {
+    closed: Vec<Vec<Vertex>>,
+    open: Vec<Vec<Vertex>>,
+}
+
+/// Which end of a drawn open cut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Start,
+    Finish,
+}
+
+impl Side {
+    fn other(self) -> Self {
+        match self {
+            Self::Start => Self::Finish,
+            Self::Finish => Self::Start,
+        }
+    }
+}
+
+/// An end of one of the open cuts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PathEnd {
+    path: usize,
+    side: Side,
+}
+
+/// The other open cut end at `vertex` when exactly two ends meet there, one of them `arrived`.
+fn continuation(
+    ends: &HashMap<Vertex, Vec<PathEnd>>,
+    vertex: Vertex,
+    arrived: PathEnd,
+) -> Option<PathEnd> {
+    match ends.get(&vertex)?.as_slice() {
+        [a, b] if *a == arrived => Some(*b),
+        [a, b] if *b == arrived => Some(*a),
+        _ => None,
     }
 }
 
@@ -359,20 +526,29 @@ fn planar_steps(pieces: &Pieces, from: Vertex, to: Vertex) -> Vec<[Vertex; 2]> {
     }
 }
 
-/// The edges a closed walk goes along more often one way than the other, sorted: a walk that
-/// goes back over an edge leaves it out, one that goes round twice keeps it.
+/// The edges a closed walk goes along an odd number of times on balance, once the walk is divided
+/// by the number of times it goes round, sorted. They form loops: a walk that goes back over an
+/// edge leaves it out, one that goes round twice counts once, and one that crosses its own
+/// interior twice the same way leaves that crossing out.
 fn loop_edges(steps: impl IntoIterator<Item = [Vertex; 2]>) -> Vec<Edge> {
     let mut net: HashMap<Edge, i64> = HashMap::new();
     for [a, b] in steps {
         *net.entry(edge_key(a, b)).or_default() += if a < b { 1 } else { -1 };
     }
+    let rounds = net
+        .values()
+        .fold(0, |rounds, net| gcd(rounds, net.unsigned_abs()));
     let mut edges: Vec<Edge> = net
         .into_iter()
-        .filter(|(_, net)| *net != 0)
+        .filter(|(_, net)| (net.unsigned_abs() / rounds.max(1)) % 2 == 1)
         .map(|(edge, _)| edge)
         .collect();
     edges.sort_unstable();
     edges
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// A count of steps that fails past `MAX_WORK`.
@@ -385,7 +561,7 @@ impl Work {
     fn add(&mut self, steps: usize) -> Result<(), TooComplex> {
         self.steps += steps;
         if self.steps > MAX_WORK {
-            return Err(TooComplex);
+            return Err(TooComplex::Work);
         }
         Ok(())
     }
@@ -414,8 +590,11 @@ struct Grid {
 }
 
 impl Grid {
-    /// A grid with about `cells` cells along the larger side of the bulk of `points`.
+    /// A grid with about `cells` cells along the larger side of the bulk of `points`, and at most
+    /// `MAX_GRID_CELLS` along the larger side of them all.
     fn fitted(points: &[Point], cells: f32) -> Self {
+        let full_extent =
+            Rect::from_points(points).map_or(0.0, |bounds| bounds.width().max(bounds.height()));
         let quantiles = |coordinate: fn(&Point) -> f32| {
             let mut values: Vec<f32> = points.iter().map(coordinate).collect();
             values.sort_by(f32::total_cmp);
@@ -433,7 +612,9 @@ impl Grid {
         let [top, bottom] = quantiles(|point| point.y);
         Self {
             origin: Point::from_xy(left, top),
-            cell_px: ((right - left).max(bottom - top) / cells).max(JOIN_TOLERANCE_PX),
+            cell_px: ((right - left).max(bottom - top) / cells)
+                .max(full_extent / MAX_GRID_CELLS)
+                .max(JOIN_TOLERANCE_PX),
         }
     }
 
@@ -486,15 +667,20 @@ impl Axis {
     }
 }
 
-/// The cells the segment from `start` to `end` passes through.
-fn cells_along(start: Point, end: Point, grid: &Grid) -> Vec<Cell> {
-    let [mut x, mut y] = grid.cell(start);
+/// The number of cells the segment from `start` to `end` passes through.
+fn cell_count_along(start: Point, end: Point, grid: &Grid) -> usize {
+    let [x, y] = grid.cell(start);
     let [end_x, end_y] = grid.cell(end);
-    let steps = (end_x - x).unsigned_abs() + (end_y - y).unsigned_abs();
+    ((end_x - x).unsigned_abs() + (end_y - y).unsigned_abs() + 1) as usize
+}
+
+/// The cells the segment from `start` to `end` passes through.
+fn cells_along(start: Point, end: Point, grid: &Grid) -> impl Iterator<Item = Cell> {
+    let [mut x, mut y] = grid.cell(start);
     let mut along_x = Axis::new(end.x - start.x, start.x, x, grid.origin.x, grid.cell_px);
     let mut along_y = Axis::new(end.y - start.y, start.y, y, grid.origin.y, grid.cell_px);
-    let mut cells = vec![[x, y]];
-    for _ in 0..steps {
+    let steps = cell_count_along(start, end, grid) - 1;
+    std::iter::once([x, y]).chain((0..steps).map(move |_| {
         if along_x.next < along_y.next {
             x += along_x.step;
             along_x.next += along_x.increment;
@@ -502,9 +688,8 @@ fn cells_along(start: Point, end: Point, grid: &Grid) -> Vec<Cell> {
             y += along_y.step;
             along_y.next += along_y.increment;
         }
-        cells.push([x, y]);
-    }
-    cells
+        [x, y]
+    }))
 }
 
 /// Where the projection of `point` falls on the line from `start` (0) to `end` (1).
@@ -664,6 +849,7 @@ impl<'a> Graph<'a> {
             list,
             of_edge,
             position,
+            vertex_component: component,
         }
     }
 
@@ -745,6 +931,8 @@ struct Faces {
     of_edge: Vec<Vec<Face>>,
     /// Index of each neighbour in the neighbour list of a vertex, by `[vertex, neighbour]`.
     position: HashMap<[Vertex; 2], usize>,
+    /// The connected part of the graph each vertex belongs to.
+    vertex_component: Vec<usize>,
 }
 
 impl Faces {
@@ -1261,6 +1449,67 @@ mod tests {
             Closure::Closed,
         );
         assert!((total_area_mm2(&cuts.join().unwrap()) - 850.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_closed_part_beside_one_drawn_as_lines_stays() {
+        let mut cuts = Cuts::default();
+        cuts.add(&square(0.0, 0.0, 30.0), Closure::Closed);
+        cuts.add(
+            &[mm(30.0, 0.0), mm(60.0, 0.0), mm(60.0, 30.0), mm(30.0, 30.0)],
+            Closure::Open,
+        );
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 1800.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_tab_added_as_lines_stays_with_its_part() {
+        let mut cuts = Cuts::default();
+        cuts.add(&square(0.0, 0.0, 30.0), Closure::Closed);
+        cuts.add(
+            &[mm(10.0, 0.0), mm(10.0, -5.0), mm(20.0, -5.0), mm(20.0, 0.0)],
+            Closure::Open,
+        );
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 950.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_closed_tab_on_an_outline_drawn_as_lines_stays() {
+        let mut cuts = Cuts::default();
+        lines(&mut cuts, &square(0.0, 0.0, 30.0));
+        cuts.add(
+            &[mm(10.0, 0.0), mm(20.0, 0.0), mm(20.0, -5.0), mm(10.0, -5.0)],
+            Closure::Closed,
+        );
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 950.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_path_through_its_own_middle_twice_is_one_region() {
+        let mut cuts = Cuts::default();
+        // Two cells in one stroke: round the left one, along the middle, round the right one,
+        // along the middle again the same way.
+        let theta = [
+            mm(10.0, 0.0),
+            mm(10.0, 10.0),
+            mm(0.0, 10.0),
+            mm(0.0, 0.0),
+            mm(10.0, 0.0),
+            mm(10.0, 10.0),
+            mm(20.0, 10.0),
+            mm(20.0, 0.0),
+        ];
+        cuts.add(&theta, Closure::Closed);
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 200.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_hole_drawn_as_lines_with_a_slit_to_the_edge_stays_a_hole() {
+        let mut cuts = Cuts::default();
+        cuts.add(&square(0.0, 0.0, 30.0), Closure::Closed);
+        lines(&mut cuts, &square(10.0, 10.0, 10.0));
+        cuts.add(&[mm(15.0, 20.0), mm(15.0, 30.0)], Closure::Open);
+        assert!((total_area_mm2(&cuts.join().unwrap()) - 800.0).abs() < 0.5);
     }
 
     #[test]

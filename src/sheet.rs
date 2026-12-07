@@ -16,6 +16,8 @@ const MAX_CHORDS_PER_CURVE: usize = 64;
 /// Most points in a sheet, counting cuts and scores after flattening and engrave outlines. It
 /// bounds the time and memory a render takes: real sheets have a few tens of thousands.
 const MAX_POINTS: usize = 200_000;
+/// Farthest a point may lie from the SVG origin along either axis, in SVG pixels (about 260 m).
+const MAX_COORDINATE_PX: f32 = 1e6;
 
 /// A chain of points in SVG pixels; a closed one does not repeat its first point.
 pub type Polyline = Vec<Point>;
@@ -60,9 +62,9 @@ pub enum Error {
     TooManyPoints {
         max_points: usize,
     },
-    /// Joining the cuts would take too long.
-    TooComplex,
-    /// A path has coordinates that are not finite once transformed.
+    /// Joining the cuts was given up.
+    TooComplex(cuts::TooComplex),
+    /// A path has coordinates that are not finite or too far out once transformed.
     Coordinates,
 }
 
@@ -72,7 +74,7 @@ impl std::fmt::Display for Error {
             Self::TooManyPoints { max_points } => {
                 write!(f, "the drawing has more than {max_points} points")
             }
-            Self::TooComplex => write!(f, "the cuts are too complex to join"),
+            Self::TooComplex(reason) => write!(f, "{reason}"),
             Self::Coordinates => write!(f, "a path has coordinates out of range"),
         }
     }
@@ -93,10 +95,7 @@ impl Sheet {
     pub fn from_tree(tree: &usvg::Tree, config: &Config) -> Result<Self, Error> {
         let mut marks = Marks::default();
         marks.add_group(tree.root(), config)?;
-        let cuts = marks
-            .cuts
-            .join()
-            .map_err(|cuts::TooComplex| Error::TooComplex)?;
+        let cuts = marks.cuts.join().map_err(Error::TooComplex)?;
         Ok(Self {
             material: cuts.material,
             walls: cuts.walls,
@@ -145,6 +144,7 @@ impl Marks {
             .data()
             .clone()
             .transform(path.abs_transform())
+            .filter(|data| is_in_range(data.bounds()))
             .ok_or(Error::Coordinates)?;
         if let Some(stroke) = path.stroke() {
             let operation = config.stroke_operation(stroke.paint());
@@ -187,6 +187,13 @@ fn too_many_points() -> Error {
     Error::TooManyPoints {
         max_points: MAX_POINTS,
     }
+}
+
+/// Whether the rectangle lies within `MAX_COORDINATE_PX` of the origin.
+fn is_in_range(bounds: Rect) -> bool {
+    [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
+        .iter()
+        .all(|coordinate| coordinate.abs() <= MAX_COORDINATE_PX)
 }
 
 fn point_bounds<'a>(points: impl Iterator<Item = &'a Point>) -> Option<Rect> {
@@ -522,6 +529,19 @@ mod tests {
         for point in circle {
             assert!((point.distance(centre) - radius).abs() < 0.5, "{point:?}");
         }
+    }
+
+    #[test]
+    fn far_coordinates_are_an_error() {
+        let tree = usvg::Tree::from_str(
+            &svg(r##"<path d="M0 0 H1e30" fill="none" stroke="#ff0000" stroke-width="0.1"/>"##),
+            &usvg::Options::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            Sheet::from_tree(&tree, &Config::default()),
+            Err(Error::Coordinates)
+        ));
     }
 
     #[test]

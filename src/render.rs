@@ -45,7 +45,7 @@ const SEAM_PX: f32 = 0.5;
 /// Times the material is filled or stroked: shadow, top face, mask and rim.
 const MATERIAL_PASSES: f32 = 4.0;
 /// Cost of a wall pixel next to a pixel of a large fill: walls are many small paths.
-const WALL_COST: f32 = 6.0;
+const WALL_COST: f32 = 12.0;
 /// Cost of building and filling one wall besides its pixels, in wall pixels.
 const WALL_OVERHEAD_PX: f32 = 300.0;
 /// Cost of a line pixel next to a pixel of a large fill: each line is stroked into a path first.

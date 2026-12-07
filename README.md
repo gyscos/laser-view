@@ -29,12 +29,14 @@ The cuts are joined into one graph: ends closer than 0.1 mm meet, and cuts are s
 cross or where one ends on another, so outlines can be written in one path, as separate segments
 (as many DXF conversions do), with duplicates, or with edges shared by neighbouring parts.
 
-Material changes across the closed cuts, each counted once however often it is drawn, and across
-the outer boundary of each group of connected cuts drawn partly as open lines (an outline or a hole
-written as separate segments). An edge on two of these does not change it, as in the even-odd
-rule: a rectangle drawn on the edge of an outline is a notch, and two overlapping closed shapes
-leave a hole where they overlap. Other open cuts divide the material into pieces without changing
-it, like the lines of a jigsaw puzzle; those that enclose nothing (living hinges) are slits.
+Material changes across closed cuts, each counted once however often it is drawn. Open cuts that
+meet end to end, two at a time, count as one closed cut, so a hole written as separate lines stays
+a hole. Material also changes across the outer boundary of each group of connected cuts that open
+cuts draw part of (an outline written as lines, a neighbour drawn as three lines beside a closed
+part, a tab added as lines). An edge on two of these does not change it, as in the even-odd rule:
+a rectangle drawn on the edge of an outline is a notch, and two overlapping closed shapes leave a
+hole where they overlap. Other open cuts divide the material into pieces without changing it, like
+the lines of a jigsaw puzzle; those that enclose nothing (living hinges) are slits.
 
 When a score, slit or engrave lies entirely outside every part (calibration and test files,
 labels on the offcut), or nothing is cut out, the sheet is drawn as a plain board around all the
@@ -101,8 +103,10 @@ Walls are drawn at least 3 pixels high, so thin sheets still read as 3D in small
 laser-view --size 2048 part.laser.svg part.png
 ```
 
-`--size` is the length of the larger side of the image, in pixels, up to 8192. Files over 16 MiB,
-with more than 200,000 points, or too complex to draw in a few seconds are refused with an error.
+`--size` is the length of the larger side of the image, in pixels, up to 8192. Files are refused
+with an error when they are over 16 MiB, have more than 200,000 points, have coordinates more than
+about 260 m from the origin, have cuts crossing into more than 300,000 vertices, or would take
+more than a few seconds to join or draw.
 
 ## Installing
 
